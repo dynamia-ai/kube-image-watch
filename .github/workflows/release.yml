@@ -53,7 +53,8 @@ jobs:
           image_repo="ghcr.io/${owner_lower}/${CHART_NAME}"
 
           if [[ "${EVENT_NAME}" == "release" ]]; then
-            if [[ ! "${RELEASE_TAG}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            semver_re='^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(\.(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?$'
+            if [[ ! "${RELEASE_TAG}" =~ ${semver_re} ]]; then
               echo "::error::Release tag '${RELEASE_TAG}' is not a valid SemVer tag"
               exit 1
             fi
@@ -65,9 +66,11 @@ jobs:
             oci_alias_tag=""
           else
             # Helm strictly enforces SemVer 2.0, so main snapshots use 0.0.0-main-<shortsha>.
+            # Pin appVersion to the immutable main-<shortsha> image tag so snapshot upgrades
+            # trigger a Deployment rollout and remain safe with pullPolicy: IfNotPresent.
             chart_version="0.0.0-main-${short_sha}"
             image_version="main-${short_sha}"
-            chart_app_version="latest"
+            chart_app_version="main-${short_sha}"
             image_tags="${image_repo}:latest"$'\n'"${image_repo}:main-${short_sha}"
             is_release="false"
             oci_alias_tag="main-${short_sha}"
