@@ -756,11 +756,32 @@ func formatChartVersion(chartName, chartVersion string) string {
 	}
 }
 
+func helmChangeLabel(item model.ChangeItem) string {
+	if item.Helm != nil && item.Helm.Recovered {
+		return "发布已恢复"
+	}
+	switch item.Kind {
+	case model.ChangeHelmReleaseAdded:
+		return "新增 Release"
+	case model.ChangeHelmReleaseRemoved:
+		return "已卸载"
+	case model.ChangeHelmReleaseFailed:
+		return "发布失败"
+	case model.ChangeHelmChartUpdated:
+		return "Chart 版本更新"
+	case model.ChangeHelmRevisionUpdated:
+		return "Revision 更新"
+	default:
+		return "版本变更"
+	}
+}
+
 func renderHelmChangeItemMarkdown(item model.ChangeItem) string {
 	if item.Helm == nil {
-		return fmt.Sprintf("- Helm 变更：`%s`", item.Kind)
+		return "- Helm Release 变更"
 	}
 	h := item.Helm
+	heading := helmChangeLabel(item)
 	title := fmt.Sprintf("`%s`", h.Key.String())
 	if h.DisplayName != "" {
 		title = fmt.Sprintf("%s (`%s`)", h.DisplayName, h.Key.String())
@@ -769,7 +790,7 @@ func renderHelmChangeItemMarkdown(item model.ChangeItem) string {
 	var b strings.Builder
 	switch item.Kind {
 	case model.ChangeHelmReleaseAdded:
-		fmt.Fprintf(&b, "**Helm Release · %s** — `%s`\n", title, item.Kind)
+		fmt.Fprintf(&b, "**Helm Release · %s** · %s\n", title, heading)
 		fmt.Fprintf(
 			&b,
 			"- 当前版本：**`%s (rev %d)`**（状态：`%s`",
@@ -786,7 +807,7 @@ func renderHelmChangeItemMarkdown(item model.ChangeItem) string {
 		}
 
 	case model.ChangeHelmReleaseRemoved:
-		fmt.Fprintf(&b, "**Helm Release · %s** — `%s`\n", title, item.Kind)
+		fmt.Fprintf(&b, "**Helm Release · %s** · %s\n", title, heading)
 		fmt.Fprintf(
 			&b,
 			"- 卸载前版本：`%s (rev %d)`",
@@ -798,7 +819,7 @@ func renderHelmChangeItemMarkdown(item model.ChangeItem) string {
 		}
 
 	case model.ChangeHelmReleaseFailed:
-		fmt.Fprintf(&b, "**Helm Release · %s** — ⚠️ `%s`\n", title, item.Kind)
+		fmt.Fprintf(&b, "**Helm Release · %s** · ⚠️ %s\n", title, heading)
 		fmt.Fprintf(
 			&b,
 			"- 失败尝试：**`%s (rev %d, status=%s)`**",
@@ -829,7 +850,7 @@ func renderHelmChangeItemMarkdown(item model.ChangeItem) string {
 		}
 
 	default:
-		fmt.Fprintf(&b, "**Helm Release · %s** — `%s`\n", title, item.Kind)
+		fmt.Fprintf(&b, "**Helm Release · %s** · %s\n", title, heading)
 		oldRef := "<无>"
 		if h.OldRevision > 0 || h.OldChartName != "" || h.OldChartVersion != "" {
 			oldRef = fmt.Sprintf("%s (rev %d)", formatChartVersion(h.OldChartName, h.OldChartVersion), h.OldRevision)

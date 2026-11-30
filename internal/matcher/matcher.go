@@ -2,6 +2,7 @@ package matcher
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -232,6 +233,19 @@ func NewHelmMatcher(rules []config.HelmTargetRule) (*HelmMatcher, error) {
 		rules:      compiled,
 		namespaces: namespaces,
 	}, nil
+}
+
+// Selections returns the selectors needed to reconstruct the previous Helm match scope.
+func (m *HelmMatcher) Selections() []model.HelmTargetSelection {
+	targets := make([]model.HelmTargetSelection, 0, len(m.rules))
+	for _, rule := range m.rules {
+		targets = append(targets, model.HelmTargetSelection{
+			Namespace:       rule.namespace,
+			Releases:        slices.Sorted(maps.Keys(rule.releases)),
+			ExcludeReleases: slices.Sorted(maps.Keys(rule.excludeReleases)),
+		})
+	}
+	return targets
 }
 
 // Namespaces returns the sorted deduplicated list of namespaces referenced by Helm target rules.

@@ -93,6 +93,8 @@ func BuildCommitPlan(items []model.ChangeItem) model.CommitPlan {
 			hc := &model.HelmCommitTarget{
 				Key:                  h.Key,
 				DisplayName:          h.DisplayName,
+				FirstDeployedAt:      h.FirstDeployedAt,
+				Recovered:            h.Recovered,
 				LatestRevision:       h.NewRevision,
 				LatestStatus:         h.NewStatus,
 				LatestChartName:      h.NewChartName,

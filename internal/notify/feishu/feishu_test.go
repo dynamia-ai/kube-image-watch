@@ -328,6 +328,30 @@ func TestSummaryCardsOmissionNoticeStaysWithinBudget(t *testing.T) {
 	assert.Contains(t, string(rawBytes), "/api/v1/snapshot")
 }
 
+func TestHelmChangeCardsUseReadableLabels(t *testing.T) {
+	for _, tc := range []struct {
+		kind  model.ChangeKind
+		label string
+	}{
+		{model.ChangeHelmReleaseAdded, "新增 Release"},
+		{model.ChangeHelmReleaseRemoved, "已卸载"},
+		{model.ChangeHelmReleaseFailed, "发布失败"},
+		{model.ChangeHelmChartUpdated, "Chart 版本更新"},
+		{model.ChangeHelmRevisionUpdated, "Revision 更新"},
+	} {
+		t.Run(string(tc.kind), func(t *testing.T) {
+			card := feishu.RenderChangeCard(model.ChangePage{
+				Items: []model.ChangeItem{{Kind: tc.kind, Helm: &model.HelmChangeSummary{
+					Key: model.HelmReleaseKey{Namespace: "apps", Name: "app"},
+				}}},
+			}, "")
+			content := card.Body.Elements[0].Content
+			assert.Contains(t, content, tc.label)
+			assert.NotContains(t, content, string(tc.kind))
+		})
+	}
+}
+
 func TestMixedChangeCardAndHelmSummaryRenderingWithinBudget(t *testing.T) {
 	now := time.Date(2026, 11, 28, 15, 0, 0, 0, time.UTC)
 

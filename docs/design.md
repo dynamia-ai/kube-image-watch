@@ -358,16 +358,17 @@ type PersistedState struct {
   - `namespace`（必填）：精确命名空间名。`targets` 与 `helmTargets` 至少配置其一。
   - `releases` / `excludeReleases`（可选）：Release 白名单与排除列表；`releases` 为空表示匹配该命名空间下全部 Helm Release。
   - `displayName`（可选）：仅允许在 `len(releases) == 1` 时配置。
-  - `notifyOn`（可选，默认 `chart`）：`chart` 仅在生效 `Chart` 名或版本变化时触发 `HelmChartUpdated`；`revision` 在同 Chart 修改 `values` 产生新 `deployed` revision 时额外触发 `HelmRevisionUpdated`。
+  - `notifyOn: chart`（默认）在生效的 Chart 名称或版本变化时发送 `HelmChartUpdated`。仅 `appVersion` 变化时更新快照，不发送 Chart 变更通知。`notifyOn: revision`还会在部署 revision 变化时发送 `HelmRevisionUpdated`。已告警的发布恢复部署时，两种设置都发送恢复通知。
   - `notifyFailed`（可选，默认 `true`）：当最新终态 revision 状态为 `failed` 且编号大于已确认失败 revision 时触发橙色警示 `HelmReleaseFailed`。
 - **最小缓存与最小泄露边界**：
   - 若 `helmTargets` 为空，**不启动任何 `Secret` Informer**，也不注册 `secrets` 流健康检查。
   - 仅为出现在 `helmTargets` 中的命名空间启动 `Secret` Informer，在 `ListOptions` 中强制注入 `LabelSelector: "owner=helm"`，并在 Informer `SetTransform` 阶段剔除无关字段（非 `helm.sh/release.v1` 对象清空全部 `Data`）。
-  - 解码 `secret.Data["release"]` 时执行内层标准 Base64 解码，若前 2 字节命中 gzip 魔数 `0x1f 0x8b` 则通过 `gzip.NewReader` 配合 `io.LimitReader`（上限 `16 MiB` 防御 gzip 炸弹）解压；**严格只反序列化最小元数据结构体**（`name`、`namespace`、`version`、`chart.metadata.{name, version, appVersion}`、`info.{status, description, last_deployed}`），**绝不解析、存储或打印 `config`（values）与 `manifest`**。`info.description` 经 `format.SanitizeAndTruncate` 脱敏并截断至最多 240 字符。
+  - Informer 缓存保留 Helm Secret 的完整编码 `data["release"]` 字节，其中包含 `values` 和 `manifest`。解码经过 Base64，遇到 gzip 时最多解压 16 MiB。应用仅反序列化 Release 名、命名空间、revision、Chart 元数据、部署状态、时间和说明。快照、通知和持久化基线只使用这些元数据。部署说明经脱敏后最多保留 240 字符。
   - 每个 `helmTargets` 命名空间同步将 `(namespace, "secrets")` 注册至 `HealthMonitor`；缺少 `secrets` 只读权限时 `/readyz` 降级为 `503` 并在 `unhealthyStreams` 明确列出异常流。
 - **暂态抑制与双层快照**：
   - 同一 Release 的多个历史 Secret 按 `version` 降序排列。`pending-install`、`pending-upgrade`、`pending-rollback`、`uninstalling` 仅写入 `PendingRevision` / `PendingStatus` 供快照展示，**不推进 `LatestRevision` 触发通知**，直至落定为 `deployed` 或 `failed`。
-  - `LatestRevision` 取最高编号终态 revision（优先非 `superseded` 终态，仅含 `superseded` 时兜底取最高 `superseded`）；`DeployedRevision` 取最高编号 `status == "deployed"` revision。当最新升级尝试 `failed` 时，飞书卡片与 CLI/HTTP 快照会同时标出失败尝试版本与当前集群实际仍在生效的 `DeployedRevision`；Helm `--history-max` 清理旧 `superseded` Secret 不会改变两者，保持零误报。
+  - `LatestRevision` 取最高编号终态 revision（优先非 `superseded` 终态，仅含 `superseded` 时兜底取最高 `superseded`）；`DeployedRevision` 在当前安装的 revision 中取编号最高的 `deployed` revision。当最新升级尝试 `failed` 时，飞书卡片与 CLI/HTTP 快照会同时标出失败尝试版本与当前集群实际仍在生效的 `DeployedRevision`；Helm `--history-max` 清理旧 `superseded` Secret 不会改变两者，保持零误报。
+  - 最新安装卸载后会从快照移除。使用 `helm uninstall --keep-history` 保留历史时，`uninstalled` revision 也触发卸载通知。同名重装使用独立的通知基线。
   - 5 类变更（`HelmReleaseAdded`、`HelmReleaseRemoved`、`HelmChartUpdated`、`HelmRevisionUpdated`、`HelmReleaseFailed`）统一纳入 `ChangeBatch`、`ChangePage` 与按页 `CommitPlan` 机制，同一去抖窗口内 `helm upgrade` 引起的 Chart 变更与 Workload 镜像变更自动合并入同一批次卡片。
 
 ### 跨资源属主归属与目标 Revision 判定

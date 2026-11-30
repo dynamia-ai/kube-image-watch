@@ -213,6 +213,7 @@ const (
 	HelmStatusFailed          = "failed"
 	HelmStatusSuperseded      = "superseded"
 	HelmStatusUninstalling    = "uninstalling"
+	HelmStatusUninstalled     = "uninstalled"
 	HelmStatusPendingInstall  = "pending-install"
 	HelmStatusPendingUpgrade  = "pending-upgrade"
 	HelmStatusPendingRollback = "pending-rollback"
@@ -242,6 +243,8 @@ func (k HelmReleaseKey) Compare(other HelmReleaseKey) int {
 type HelmReleaseSnapshot struct {
 	Key         HelmReleaseKey `json:"key"`
 	DisplayName string         `json:"displayName,omitempty"`
+	// Helm carries the first deployment time across upgrades and rollbacks of the same installation.
+	FirstDeployedAt time.Time `json:"-"`
 	// Latest settled (non-transient) revision reflecting the most recent deployment or failed attempt.
 	LatestRevision     int       `json:"latestRevision"`
 	LatestStatus       string    `json:"latestStatus"`
@@ -272,6 +275,8 @@ func (h HelmReleaseSnapshot) Label() string {
 
 // HelmReleaseBaseline stores the persisted notification baseline of a tracked Helm release.
 type HelmReleaseBaseline struct {
+	FirstDeployedAt      time.Time      `json:"firstDeployedAt,omitzero"`
+	FailureNotified      bool           `json:"failureNotified,omitempty"`
 	Key                  HelmReleaseKey `json:"key"`
 	DisplayName          string         `json:"displayName,omitempty"`
 	LatestRevision       int            `json:"latestRevision"`
@@ -286,6 +291,13 @@ type HelmReleaseBaseline struct {
 	LastFailedRevision   int            `json:"lastFailedRevision,omitempty"`
 }
 
+// HelmTargetSelection stores the selector of a previous Helm rule.
+type HelmTargetSelection struct {
+	Namespace       string   `json:"namespace"`
+	Releases        []string `json:"releases,omitempty"`
+	ExcludeReleases []string `json:"excludeReleases,omitempty"`
+}
+
 // PersistedState is the v1 JSON state file payload.
 type PersistedState struct {
 	SchemaVersion      int                   `json:"schemaVersion"`
@@ -294,6 +306,7 @@ type PersistedState struct {
 	UpdatedAt          time.Time             `json:"updatedAt"`
 	Workloads          []WorkloadBaseline    `json:"workloads"`
 	HelmReleases       []HelmReleaseBaseline `json:"helmReleases,omitempty"`
+	HelmTargets        []HelmTargetSelection `json:"helmTargets"`
 }
 
 // ChangeKind classifies container, workload, or Helm release lifecycle transitions.
@@ -347,6 +360,8 @@ type WorkloadSummary struct {
 
 // HelmChangeSummary carries Helm release context needed to render a Helm ChangeItem and advance its baseline.
 type HelmChangeSummary struct {
+	FirstDeployedAt      time.Time      `json:"-"`
+	Recovered            bool           `json:"recovered,omitempty"`
 	Key                  HelmReleaseKey `json:"key"`
 	DisplayName          string         `json:"displayName,omitempty"`
 	OldRevision          int            `json:"oldRevision,omitempty"`
@@ -391,6 +406,8 @@ type ChangeItem struct {
 
 // HelmCommitTarget captures the exact Helm release baseline advancement for a single ChangePage CommitEntry.
 type HelmCommitTarget struct {
+	FirstDeployedAt      time.Time      `json:"-"`
+	Recovered            bool           `json:"recovered,omitempty"`
 	Key                  HelmReleaseKey `json:"key"`
 	DisplayName          string         `json:"displayName,omitempty"`
 	LatestRevision       int            `json:"latestRevision,omitempty"`

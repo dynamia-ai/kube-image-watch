@@ -63,7 +63,7 @@ helmTargets:
   - namespace: ml-system
     releases: [gpu-stack]
     displayName: GPU Stack
-    notifyOn: chart                    # chart（默认，仅 Chart 名/版本变化触发） | revision（同 Chart 修改 values 产生新 revision 也触发）
+    notifyOn: chart                    # chart（默认，比较 Chart 名称和版本，appVersion 用于展示） | revision（部署 revision 变化也触发）
     notifyFailed: true                 # 最新 release 状态为 failed 时发送橙色警示，并展示当前仍生效的 deployed 版本
 
   - namespace: app-system

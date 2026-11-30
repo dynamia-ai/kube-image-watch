@@ -44,6 +44,7 @@ type DecodedHelmRelease struct {
 	AppVersion        string
 	Description       string
 	UpdatedAt         time.Time
+	FirstDeployedAt   time.Time
 	ObjectCreatedAt   time.Time
 	BackingObjectName string
 }
@@ -57,9 +58,10 @@ type helmReleaseMinimal struct {
 }
 
 type helmInfoMinimal struct {
-	Status       string `json:"status"`
-	Description  string `json:"description"`
-	LastDeployed string `json:"last_deployed"`
+	Status        string `json:"status"`
+	Description   string `json:"description"`
+	LastDeployed  string `json:"last_deployed"`
+	FirstDeployed string `json:"first_deployed"`
 }
 
 type helmChartMinimal struct {
@@ -158,6 +160,7 @@ func DecodeHelmRelease(obj *corev1.Secret, redactValues ...string) (DecodedHelmR
 		AppVersion:        strings.TrimSpace(parsed.Chart.Metadata.AppVersion),
 		Description:       format.SanitizeAndTruncate(parsed.Info.Description, MaxHelmDescriptionRunes, redactValues...),
 		UpdatedAt:         parseHelmTimestamp(parsed.Info.LastDeployed),
+		FirstDeployedAt:   parseHelmTimestamp(parsed.Info.FirstDeployed),
 		ObjectCreatedAt:   obj.CreationTimestamp.Time,
 		BackingObjectName: obj.Name,
 	}, true
@@ -193,14 +196,20 @@ func extractCandidateReleaseName(obj *corev1.Secret) string {
 	if lbl := strings.TrimSpace(obj.Labels["name"]); lbl != "" {
 		return lbl
 	}
-	const prefix = "sh.helm.release.v1."
-	if strings.HasPrefix(obj.Name, prefix) {
-		rest := strings.TrimPrefix(obj.Name, prefix)
-		if dot := strings.LastIndex(rest, ".v"); dot > 0 {
-			if _, err := strconv.Atoi(rest[dot+2:]); err == nil {
-				return rest[:dot]
-			}
-		}
+	return releaseNameFromSecretName(obj.Name)
+}
+
+func releaseNameFromSecretName(name string) string {
+	rest, ok := strings.CutPrefix(name, "sh.helm.release.v1.")
+	if !ok {
+		return ""
+	}
+	dot := strings.LastIndex(rest, ".v")
+	if dot <= 0 {
+		return ""
+	}
+	if rev, err := strconv.Atoi(rest[dot+2:]); err == nil && rev > 0 {
+		return rest[:dot]
 	}
 	return ""
 }
@@ -234,8 +243,15 @@ func assembleHelmReleaseSnapshot(
 	var bestDeployed *DecodedHelmRelease
 	var bestTransient *DecodedHelmRelease
 
+	firstDeployed := sorted[0].FirstDeployedAt
 	for i := range sorted {
 		rev := &sorted[i]
+		// A retained uninstall ends the older history. Helm can also turn
+		// that record into superseded when a new installation uses --replace.
+		previousInstall := !firstDeployed.IsZero() && !rev.FirstDeployedAt.IsZero() && !firstDeployed.Equal(rev.FirstDeployedAt)
+		if rev.Status == model.HelmStatusUninstalled || previousInstall {
+			break
+		}
 		if isHelmTransientStatus(rev.Status) {
 			if bestTransient == nil {
 				bestTransient = rev
@@ -260,6 +276,9 @@ func assembleHelmReleaseSnapshot(
 	if latest == nil {
 		latest = bestSuperseded
 	}
+	if latest == nil && bestTransient == nil {
+		return model.HelmReleaseSnapshot{}, false
+	}
 
 	snap := model.HelmReleaseSnapshot{
 		Key:         key,
@@ -268,6 +287,7 @@ func assembleHelmReleaseSnapshot(
 	}
 
 	if latest != nil {
+		snap.FirstDeployedAt = latest.FirstDeployedAt
 		snap.LatestRevision = latest.Revision
 		snap.LatestStatus = latest.Status
 		snap.LatestChartName = latest.ChartName
@@ -288,6 +308,9 @@ func assembleHelmReleaseSnapshot(
 	if bestTransient != nil && (latest == nil || bestTransient.Revision >= latest.Revision) {
 		snap.PendingRevision = bestTransient.Revision
 		snap.PendingStatus = bestTransient.Status
+		if latest == nil {
+			snap.FirstDeployedAt = bestTransient.FirstDeployedAt
+		}
 	}
 
 	return snap, true

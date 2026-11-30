@@ -32,11 +32,18 @@ type WorkloadUpdateEvent struct {
 	Exists   bool
 }
 
-// HelmReleaseUpdateEvent carries a recomputed HelmReleaseSnapshot (or its deletion) for a single HelmReleaseKey.
+// HelmReleaseUpdateEvent carries a release update or a namespace rescan when a deletion cannot be attributed to one release.
 type HelmReleaseUpdateEvent struct {
 	Key      model.HelmReleaseKey
 	Snapshot *model.HelmReleaseSnapshot
 	Exists   bool
+	Rescan   *HelmNamespaceRescan
+}
+
+// HelmNamespaceRescan lists all matching releases currently in the namespace cache.
+type HelmNamespaceRescan struct {
+	Namespace string
+	Releases  []model.HelmReleaseSnapshot
 }
 
 type nsStores struct {
@@ -308,30 +315,6 @@ func (w *Watcher) ListMatchedHelmReleases(observedAt time.Time) []model.HelmRele
 	return all
 }
 
-// HasRawHelmRelease reports whether any non-deleting Helm release Secret exists in cache for key regardless of target filters.
-func (w *Watcher) HasRawHelmRelease(key model.HelmReleaseKey) bool {
-	st, ok := w.stores[key.Namespace]
-	if !ok || st.secrets == nil {
-		return false
-	}
-	for _, item := range st.secrets.GetStore().List() {
-		sec, ok := item.(*corev1.Secret)
-		if !ok || sec == nil || sec.DeletionTimestamp != nil || sec.Type != HelmReleaseObjectType {
-			continue
-		}
-		if labelName := strings.TrimSpace(sec.Labels["name"]); labelName != "" {
-			if labelName == key.Name {
-				return true
-			}
-			continue
-		}
-		if decoded, valid := DecodeHelmRelease(sec, w.redactValues...); valid && decoded.Name == key.Name {
-			return true
-		}
-	}
-	return false
-}
-
 // HasRawWorkload reports whether the underlying workload controller exists in the cluster cache regardless of target filters.
 func (w *Watcher) HasRawWorkload(key model.WorkloadKey) bool {
 	obj, ok := w.getRawWorkloadObject(key)
@@ -532,7 +515,7 @@ func (w *Watcher) registerHelmHandlers(ns string, st *nsStores) error {
 	_, err := st.secrets.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    func(obj any) { w.handleSecretObj(ns, obj) },
 		UpdateFunc: func(oldObj, newObj any) { w.handleSecretUpdate(ns, oldObj, newObj) },
-		DeleteFunc: func(obj any) { w.handleSecretObj(ns, unwrapDeleted(obj)) },
+		DeleteFunc: func(obj any) { w.handleSecretDelete(ns, obj) },
 	})
 	return err
 }
@@ -545,6 +528,51 @@ func (w *Watcher) handleSecretObj(ns string, obj any) {
 	if name := w.resolveSecretReleaseName(sec); name != "" {
 		w.emitHelmRecomputed(model.HelmReleaseKey{Namespace: ns, Name: name})
 	}
+}
+
+func (w *Watcher) handleSecretDelete(ns string, obj any) {
+	if !w.readyForEvents.Load() {
+		return
+	}
+	sec, ok := unwrapDeleted(obj).(*corev1.Secret)
+	if ok && sec != nil {
+		if sec.Type != "" && sec.Type != HelmReleaseObjectType {
+			return
+		}
+		if name := w.resolveSecretReleaseName(sec); name != "" {
+			w.emitHelmRecomputed(model.HelmReleaseKey{Namespace: ns, Name: name})
+			return
+		}
+	}
+
+	var key string
+	switch tombstone := obj.(type) {
+	case cache.DeletedFinalStateUnknown:
+		key = tombstone.Key
+	case *cache.DeletedFinalStateUnknown:
+		if tombstone != nil {
+			key = tombstone.Key
+		}
+	}
+	namespace, secretName, err := cache.SplitMetaNamespaceKey(key)
+	if err == nil && (namespace == "" || namespace == ns) {
+		if name := releaseNameFromSecretName(secretName); name != "" {
+			w.emitHelmRecomputed(model.HelmReleaseKey{Namespace: ns, Name: name})
+			return
+		}
+	}
+
+	// The informer store already reflects the deletion. Reconcile only its namespace
+	// so a missing tombstone object cannot leave a stale observed release.
+	st, ok := w.stores[ns]
+	if !ok || st.secrets == nil {
+		return
+	}
+	secrets := castSlice[*corev1.Secret](st.secrets.GetStore().List())
+	releases := w.builder.BuildNamespaceHelmReleases(ns, secrets, w.clock.Now())
+	w.emitHelmEvent(HelmReleaseUpdateEvent{
+		Rescan: &HelmNamespaceRescan{Namespace: ns, Releases: releases},
+	})
 }
 
 func (w *Watcher) handleSecretUpdate(ns string, oldObj, newObj any) {
@@ -587,16 +615,13 @@ func (w *Watcher) emitHelmRecomputed(key model.HelmReleaseKey) {
 	}
 	secs := castSlice[*corev1.Secret](st.secrets.GetStore().List())
 	snap, exists := w.builder.BuildSingleHelmRelease(key, secs, w.clock.Now())
-	ev := HelmReleaseUpdateEvent{
-		Key:      key,
-		Snapshot: snap,
-		Exists:   exists,
-	}
+	w.emitHelmEvent(HelmReleaseUpdateEvent{Key: key, Snapshot: snap, Exists: exists})
+}
 
-	stopCh := w.stopChan()
+func (w *Watcher) emitHelmEvent(ev HelmReleaseUpdateEvent) {
 	select {
 	case w.helmUpdatesCh <- ev:
-	case <-stopCh:
+	case <-w.stopChan():
 	}
 }
 

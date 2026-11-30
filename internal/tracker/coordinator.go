@@ -34,7 +34,6 @@ type WorkloadSource interface {
 	ListMatchedWorkloads(observedAt time.Time) []model.WorkloadSnapshot
 	ListMatchedHelmReleases(observedAt time.Time) []model.HelmReleaseSnapshot
 	HasRawWorkload(key model.WorkloadKey) bool
-	HasRawHelmRelease(key model.HelmReleaseKey) bool
 	MatchWorkloadRule(key model.WorkloadKey) (matcher.MatchedRule, bool)
 	Updates() <-chan kube.WorkloadUpdateEvent
 	HelmUpdates() <-chan kube.HelmReleaseUpdateEvent
@@ -42,6 +41,8 @@ type WorkloadSource interface {
 }
 
 type helmBaselineMem struct {
+	firstDeployedAt      time.Time
+	failureNotified      bool
 	key                  model.HelmReleaseKey
 	displayName          string
 	latestRevision       int
@@ -58,6 +59,8 @@ type helmBaselineMem struct {
 
 func (hb *helmBaselineMem) toPersisted() model.HelmReleaseBaseline {
 	return model.HelmReleaseBaseline{
+		FirstDeployedAt:      hb.firstDeployedAt,
+		FailureNotified:      hb.failureNotified,
 		Key:                  hb.key,
 		DisplayName:          hb.displayName,
 		LatestRevision:       hb.latestRevision,
@@ -317,7 +320,7 @@ func (c *Coordinator) Bootstrap(ctx context.Context) error {
 			c.notified[w.Key] = buildSilentWorkloadBaseline(w)
 		}
 		for _, hr := range initialHelm {
-			if hr.LatestRevision > 0 {
+			if helmSettled(hr) {
 				c.helmNotified[hr.Key] = buildSilentHelmBaseline(hr)
 			}
 		}
@@ -420,39 +423,47 @@ func (c *Coordinator) restoreFromPersisted(ctx context.Context, persisted model.
 	}
 
 	for _, hb := range persisted.HelmReleases {
-		hObs, inObserved := c.helmObserved[hb.Key]
-		if inObserved {
-			mem := helmBaselineFromPersisted(hb)
-			mem.displayName = hObs.DisplayName
-			c.helmNotified[hb.Key] = mem
-			continue
-		}
-
-		// Helm release is absent from observed: distinguish rule exclusion vs genuine cluster uninstall.
-		if c.source.HasRawHelmRelease(hb.Key) {
-			dirtyPersist = true
-			continue
-		}
 		if _, canMatch := c.helmMatcher.Match(hb.Key); !canMatch {
 			dirtyPersist = true
 			continue
 		}
-		if !c.trackerCfg.NotifyHelmLifecycleEnabled() {
+		mem := helmBaselineFromPersisted(hb)
+		if hObs, inObserved := c.helmObserved[hb.Key]; inObserved {
+			if mem.replacedBy(hObs, true) {
+				if !c.trackerCfg.NotifyHelmLifecycleEnabled() {
+					dirtyPersist = true
+					continue
+				}
+				c.helmAbsentSince[hb.Key] = c.clock.Now()
+			}
+			mem.displayName = hObs.DisplayName
+		} else if !c.trackerCfg.NotifyHelmLifecycleEnabled() {
 			dirtyPersist = true
 			continue
 		}
-
-		c.helmNotified[hb.Key] = helmBaselineFromPersisted(hb)
+		c.helmNotified[hb.Key] = mem
 	}
 
-	if fpChanged {
-		for _, hObs := range c.helmObserved {
-			if hObs.LatestRevision <= 0 {
-				continue
-			}
-			if _, exists := c.helmNotified[hObs.Key]; !exists {
-				c.helmNotified[hObs.Key] = buildSilentHelmBaseline(hObs)
-				dirtyPersist = true
+	if fpChanged && persisted.HelmTargets != nil {
+		rules := make([]config.HelmTargetRule, 0, len(persisted.HelmTargets))
+		for _, sel := range persisted.HelmTargets {
+			rules = append(rules, config.HelmTargetRule{
+				Namespace: sel.Namespace, Releases: sel.Releases, ExcludeReleases: sel.ExcludeReleases,
+			})
+		}
+		previous, err := matcher.NewHelmMatcher(rules)
+		if err != nil {
+			c.logger.Warn("invalid previous Helm selection", "error", err)
+		} else {
+			for _, hObs := range c.helmObserved {
+				if !helmSettled(hObs) {
+					continue
+				}
+				_, baselined := c.helmNotified[hObs.Key]
+				_, previouslyMatched := previous.Match(hObs.Key)
+				if !baselined && !previouslyMatched {
+					c.helmNotified[hObs.Key] = buildSilentHelmBaseline(hObs)
+				}
 			}
 		}
 	}
@@ -696,15 +707,42 @@ func (c *Coordinator) applyObservedEvent(ev kube.WorkloadUpdateEvent) {
 }
 
 func (c *Coordinator) applyHelmObservedEvent(ev kube.HelmReleaseUpdateEvent) {
-	if ev.Exists && ev.Snapshot != nil {
-		c.helmObserved[ev.Key] = *ev.Snapshot
-		delete(c.helmAbsentSince, ev.Key)
+	if ev.Rescan != nil {
+		present := make(map[model.HelmReleaseKey]struct{}, len(ev.Rescan.Releases))
+		for _, snap := range ev.Rescan.Releases {
+			present[snap.Key] = struct{}{}
+			c.observeHelmRelease(snap)
+		}
+		for key := range c.helmObserved {
+			if _, exists := present[key]; key.Namespace == ev.Rescan.Namespace && !exists {
+				c.markHelmReleaseAbsent(key)
+			}
+		}
 		return
 	}
-	delete(c.helmObserved, ev.Key)
-	if _, tracked := c.helmNotified[ev.Key]; tracked {
-		if _, hasAbsent := c.helmAbsentSince[ev.Key]; !hasAbsent {
-			c.helmAbsentSince[ev.Key] = c.clock.Now()
+	if ev.Exists && ev.Snapshot != nil {
+		c.observeHelmRelease(*ev.Snapshot)
+		return
+	}
+	c.markHelmReleaseAbsent(ev.Key)
+}
+
+func (c *Coordinator) observeHelmRelease(snap model.HelmReleaseSnapshot) {
+	c.helmObserved[snap.Key] = snap
+	if absentAt, absent := c.helmAbsentSince[snap.Key]; absent {
+		baseline, tracked := c.helmNotified[snap.Key]
+		expired := !c.trackerCfg.NotifyHelmLifecycleEnabled() && c.clock.Now().Sub(absentAt) >= c.trackerCfg.DebounceWindow
+		if !tracked || (!expired && !baseline.replacedBy(snap, true) && snap.LatestRevision > 0) {
+			delete(c.helmAbsentSince, snap.Key)
+		}
+	}
+}
+
+func (c *Coordinator) markHelmReleaseAbsent(key model.HelmReleaseKey) {
+	delete(c.helmObserved, key)
+	if _, tracked := c.helmNotified[key]; tracked {
+		if _, hasAbsent := c.helmAbsentSince[key]; !hasAbsent {
+			c.helmAbsentSince[key] = c.clock.Now()
 		}
 	}
 }

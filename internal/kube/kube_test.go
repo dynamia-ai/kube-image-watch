@@ -1093,7 +1093,9 @@ func TestHelmSnapshotDualLayerPendingAndWatcherLabelSelectorAndStreamHealth(t *t
 	require.NoError(t, wHelmOnly.StartAndSync(ctx))
 
 	assert.Equal(t, "owner=helm", secLW.LastListSelector())
-	assert.Equal(t, "owner=helm", secLW.LastWatchSelector())
+	require.Eventually(t, func() bool {
+		return secLW.LastWatchSelector() == "owner=helm"
+	}, 2*time.Second, 10*time.Millisecond)
 
 	snaps := wHelmOnly.ListMatchedHelmReleases(fc.Now())
 	require.Len(t, snaps, 1)
@@ -1121,6 +1123,26 @@ func TestHelmSnapshotDualLayerPendingAndWatcherLabelSelectorAndStreamHealth(t *t
 	require.Len(t, hs.UnhealthyStreams, 1)
 	assert.Equal(t, "ns-helm", hs.UnhealthyStreams[0].Namespace)
 	assert.Equal(t, kube.ResourceSecrets, hs.UnhealthyStreams[0].Resource)
+}
+
+func TestHelmRetainedUninstallDoesNotExposeAnActiveRelease(t *testing.T) {
+	hm, err := matcher.NewHelmMatcher([]config.HelmTargetRule{{Namespace: "ns-helm"}})
+	require.NoError(t, err)
+	builder := kube.NewSnapshotBuilder(nil).WithHelmMatcher(hm)
+	key := model.HelmReleaseKey{Namespace: "ns-helm", Name: "app"}
+	deployed := buildHelmTestSecret(t, key.Name, 1, "deployed", "0.1.0", "v1", "")
+	uninstalled := buildHelmTestSecret(t, key.Name, 2, "uninstalled", "0.2.0", "v2", "")
+	now := time.Now()
+	history := []*corev1.Secret{deployed, uninstalled}
+	assert.Empty(t, builder.BuildNamespaceHelmReleases(key.Namespace, history, now))
+	_, exists := builder.BuildSingleHelmRelease(key, history, now)
+	assert.False(t, exists)
+
+	failedReinstall := buildHelmTestSecret(t, key.Name, 3, "failed", "0.3.0", "v3", "")
+	snap, exists := builder.BuildSingleHelmRelease(key, append(history, failedReinstall), now)
+	require.True(t, exists)
+	assert.Equal(t, 3, snap.LatestRevision)
+	assert.Zero(t, snap.DeployedRevision)
 }
 
 func waitUntilStreamUnhealthy(t *testing.T, hm *kube.HealthMonitor, fc *clocktest.FakeClock) {

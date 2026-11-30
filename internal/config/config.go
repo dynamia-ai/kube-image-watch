@@ -117,7 +117,7 @@ type TargetRule struct {
 	DisplayName           string               `yaml:"displayName"`
 }
 
-// HelmNotifyOn controls whether Helm release upgrades notify only on Chart changes or on every Revision.
+// HelmNotifyOn controls whether upgrades notify on chart name or version changes, or on every deployed revision.
 type HelmNotifyOn string
 
 const (
