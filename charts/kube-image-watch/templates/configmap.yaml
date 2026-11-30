@@ -1,0 +1,68 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "kube-image-watch.fullname" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kube-image-watch.labels" . | nindent 4 }}
+data:
+  config.yaml: |
+    cluster:
+      name: {{ .Values.config.cluster.name | quote }}
+      {{- if .Values.config.cluster.kubeconfig }}
+      kubeconfig: {{ .Values.config.cluster.kubeconfig | quote }}
+      {{- end }}
+      {{- if .Values.config.cluster.context }}
+      context: {{ .Values.config.cluster.context | quote }}
+      {{- end }}
+
+    tracker:
+      debounceWindow: {{ .Values.config.tracker.debounceWindow }}
+      maxWait: {{ .Values.config.tracker.maxWait }}
+      resyncPeriod: {{ .Values.config.tracker.resyncPeriod }}
+      apiProbeInterval: {{ .Values.config.tracker.apiProbeInterval }}
+      staleThreshold: {{ .Values.config.tracker.staleThreshold }}
+      notifyOnStartup: {{ .Values.config.tracker.notifyOnStartup }}
+      notifyWorkloadLifecycle: {{ .Values.config.tracker.notifyWorkloadLifecycle }}
+      timezone: {{ .Values.config.tracker.timezone | quote }}
+
+    state:
+      {{- if .Values.persistence.enabled }}
+      file: {{ printf "%s/%s" (trimSuffix "/" .Values.persistence.mountPath) .Values.persistence.stateFileName | quote }}
+      {{- else }}
+      file: ""
+      {{- end }}
+
+    summary:
+      dailyAt: {{ .Values.config.summary.dailyAt | quote }}
+
+    server:
+      enabled: {{ .Values.config.server.enabled }}
+      listenAddr: {{ .Values.config.server.listenAddr | quote }}
+
+    log:
+      level: {{ .Values.config.log.level | quote }}
+      format: {{ .Values.config.log.format | quote }}
+
+    notifier:
+      feishu:
+        webhookURLEnv: FEISHU_WEBHOOK_URL
+        {{- if eq (include "kube-image-watch.hasFeishuSecret" .) "true" }}
+        secretEnv: FEISHU_WEBHOOK_SECRET
+        {{- else }}
+        secretEnv: ""
+        {{- end }}
+        titlePrefix: {{ .Values.config.notifier.feishu.titlePrefix | quote }}
+        timeout: {{ .Values.config.notifier.feishu.timeout }}
+        rateLimitPerSecond: {{ .Values.config.notifier.feishu.rateLimitPerSecond }}
+        rateLimitPerMinute: {{ .Values.config.notifier.feishu.rateLimitPerMinute }}
+        maxChangePagesPerFlush: {{ .Values.config.notifier.feishu.maxChangePagesPerFlush }}
+        maxSummaryPages: {{ .Values.config.notifier.feishu.maxSummaryPages }}
+        allowInsecureHTTP: {{ .Values.config.notifier.feishu.allowInsecureHTTP }}
+
+    {{- if .Values.config.targets }}
+    targets:
+      {{- toYaml .Values.config.targets | nindent 6 }}
+    {{- else }}
+    targets: []
+    {{- end }}

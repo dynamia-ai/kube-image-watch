@@ -1,0 +1,58 @@
+cluster:
+  name: gpu-staging                    # 必填；展示名，并参与状态文件身份校验
+  kubeconfig: ""                       # 可选；为空时按 KUBECONFIG / ~/.kube/config / InCluster 顺序加载
+  context: gpu-staging                 # 可选；显式指定 kubeconfig context；集群内模式留空
+
+tracker:
+  debounceWindow: 10s                  # 去抖聚合窗口，默认 10s
+  maxWait: 30s                         # 最大等待上限，默认 30s
+  resyncPeriod: 10m                    # Informer 定期重同步周期，默认 10m
+  apiProbeInterval: 30s                # API 可达性探针周期，默认 30s
+  staleThreshold: 90s                  # API 不可达或任一必需资源流持续失败超过该时长，快照标为 stale，默认 90s
+  notifyOnStartup: false               # 启动完成后是否发送当前版本总览卡片，默认 false
+  notifyWorkloadLifecycle: true        # 目标规则下新增/删除 Workload 是否通知，默认 true
+  timezone: Asia/Shanghai              # 卡片时间展示时区，默认 Asia/Shanghai
+
+state:
+  file: ""                             # 可选；如 /var/lib/kube-image-watch/state.json，为空表示纯内存基线
+
+summary:
+  dailyAt: ""                          # 可选；如 "09:30"，按 timezone 每天发送一次总览，为空表示关闭
+
+server:
+  enabled: true                        # 默认开启只读健康检查与快照端点
+  listenAddr: "127.0.0.1:8080"         # 默认仅绑定回环地址；集群内清单显式改为 ":8080"
+
+log:
+  level: info                          # debug | info | warn | error
+  format: text                         # text | json
+
+notifier:
+  feishu:
+    webhookURL: ""                     # 直接配置（需 HTTPS）或使用 webhookURLEnv
+    webhookURLEnv: FEISHU_WEBHOOK_URL  # 环境变量名
+    secret: ""
+    secretEnv: ""                      # 可选；一旦显式配置了 secretEnv，对应环境变量必须非空，禁止静默降级为无签名
+    titlePrefix: ""                    # 可选；群机器人开启关键词校验时可配置
+    timeout: 10s                       # 单次 HTTP 请求超时，默认 10s
+    rateLimitPerSecond: 2              # 共享秒级限流上限（低于飞书 5/s），默认 2
+    rateLimitPerMinute: 60             # 共享分钟级限流上限（低于飞书 100/min），默认 60
+    maxChangePagesPerFlush: 5          # 变更通知单轮最多发送页数，余项下轮续发不丢弃，默认 5
+    maxSummaryPages: 5                 # 版本总览最多分页数，超出在末页附查询指引，默认 5
+    allowInsecureHTTP: false           # 默认仅允许 HTTPS，本地联调测试可显式开启
+
+targets:
+  - namespace: ml-system
+    kinds: [Deployment]
+    names: [gpu-scheduler]
+    containers: [scheduler-extender]
+    displayName: GPU Scheduler
+
+  - namespace: ml-system
+    kinds: [DaemonSet]
+    names: [gpu-device-plugin]
+    displayName: GPU Device Plugin
+
+  - namespace: app-system
+    kinds: [Deployment, StatefulSet]
+    names: [model-api, web-ui, postgresql]

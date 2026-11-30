@@ -1,0 +1,18 @@
+kube-image-watch has been deployed to namespace {{ .Release.Namespace }}.
+
+Cluster display name: {{ .Values.config.cluster.name }}
+{{- $nsRaw := include "kube-image-watch.targetNamespaces" . }}
+{{- if $nsRaw }}
+Watched namespaces (read-only Role/RoleBinding): {{ join ", " (splitList "\n" $nsRaw) }}
+{{- else }}
+WARNING: No target rules are configured in config.targets. Configure at least one rule in config.targets.
+{{- end }}
+{{- if not (or .Values.feishu.existingSecret .Values.feishu.webhookURL) }}
+WARNING: Neither feishu.existingSecret nor feishu.webhookURL is set. Configure one so notifications can be delivered.
+{{- end }}
+
+Check rollout and read-only snapshot locally:
+  kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "kube-image-watch.fullname" . }}
+  kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ include "kube-image-watch.fullname" . }} 18080:8080
+  curl -fsS http://127.0.0.1:18080/readyz
+  curl -fsS http://127.0.0.1:18080/api/v1/snapshot

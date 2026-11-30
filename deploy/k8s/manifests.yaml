@@ -1,0 +1,223 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kube-image-watch
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kube-image-watch
+  namespace: kube-image-watch
+---
+# 按被监控命名空间授予最小只读 Role（严禁授予任何写权限或 secrets 读取权限）。
+# 如增减监控命名空间，请对应复制下方 Role + RoleBinding（推荐使用 charts/kube-image-watch 自动按 targets 渲染）。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kube-image-watch-reader
+  namespace: ml-system
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments", "daemonsets", "statefulsets", "replicasets", "controllerrevisions"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kube-image-watch-reader
+  namespace: ml-system
+subjects:
+  - kind: ServiceAccount
+    name: kube-image-watch
+    namespace: kube-image-watch
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kube-image-watch-reader
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kube-image-watch-reader
+  namespace: app-system
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments", "daemonsets", "statefulsets", "replicasets", "controllerrevisions"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kube-image-watch-reader
+  namespace: app-system
+subjects:
+  - kind: ServiceAccount
+    name: kube-image-watch
+    namespace: kube-image-watch
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kube-image-watch-reader
+---
+# 生产部署前请替换为真实的飞书自定义机器人 Webhook 地址与签名密钥（或改由 ExternalSecret / SealedSecret 注入）。
+apiVersion: v1
+kind: Secret
+metadata:
+  name: kube-image-watch-feishu
+  namespace: kube-image-watch
+type: Opaque
+stringData:
+  FEISHU_WEBHOOK_URL: "https://open.feishu.cn/open-apis/bot/v2/hook/REPLACE_WITH_TOKEN"
+  FEISHU_WEBHOOK_SECRET: "REPLACE_WITH_SECRET"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kube-image-watch-config
+  namespace: kube-image-watch
+data:
+  config.yaml: |
+    cluster:
+      name: gpu-staging
+      kubeconfig: ""
+      context: ""
+
+    tracker:
+      debounceWindow: 10s
+      maxWait: 30s
+      resyncPeriod: 10m
+      apiProbeInterval: 30s
+      staleThreshold: 90s
+      notifyOnStartup: false
+      notifyWorkloadLifecycle: true
+      timezone: Asia/Shanghai
+
+    # 如需跨 Pod 重启保留已通知基线，请将 file 设为 "/var/lib/kube-image-watch/state.json"，
+    # 并在下方 Deployment 中挂载单实例 ReadWriteOnce PVC 且设置 strategy.type: Recreate。
+    state:
+      file: ""
+
+    summary:
+      dailyAt: "09:30"
+
+    # 集群内运行显式绑定 ":8080" 供 kubelet 存活与就绪探针访问；
+    # 默认不创建对外 Service / Ingress，避免暴露镜像与版本信息。
+    server:
+      enabled: true
+      listenAddr: ":8080"
+
+    log:
+      level: info
+      format: json
+
+    notifier:
+      feishu:
+        webhookURLEnv: FEISHU_WEBHOOK_URL
+        secretEnv: FEISHU_WEBHOOK_SECRET
+        timeout: 10s
+        rateLimitPerSecond: 2
+        rateLimitPerMinute: 60
+        maxChangePagesPerFlush: 5
+        maxSummaryPages: 5
+
+    targets:
+      - namespace: ml-system
+        kinds: [Deployment]
+        names: [gpu-scheduler]
+        containers: [scheduler-extender]
+        displayName: GPU Scheduler
+      - namespace: ml-system
+        kinds: [DaemonSet]
+        names: [gpu-device-plugin]
+        displayName: GPU Device Plugin
+      - namespace: app-system
+        kinds: [Deployment, StatefulSet]
+        names: [model-api, web-ui, postgresql]
+---
+# 单写者与 PVC 部署约束说明：
+# - kube-image-watch 正式运行在启用 state.file 时会对 <state.file>.lock 获取非阻塞排他 flock。
+# - 若启用 PVC 持久化，Deployment 必须保持 replicas: 1 且 strategy.type: Recreate，防止滚动更新期间新旧 Pod 并发抢占状态文件锁。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kube-image-watch
+  namespace: kube-image-watch
+  labels:
+    app.kubernetes.io/name: kube-image-watch
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kube-image-watch
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kube-image-watch
+    spec:
+      serviceAccountName: kube-image-watch
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      containers:
+        - name: kube-image-watch
+          # 生产部署建议替换为明确的版本号或不可变摘要（如 ghcr.io/dynamia-ai/kube-image-watch:v0.1.0@sha256:...）。
+          image: ghcr.io/dynamia-ai/kube-image-watch:v0.1.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - watch
+            - --config=/etc/kube-image-watch/config.yaml
+          envFrom:
+            - secretRef:
+                name: kube-image-watch-feishu
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/kube-image-watch
+              readOnly: true
+            # 若启用 state.file: "/var/lib/kube-image-watch/state.json"，取消注释并绑定 ReadWriteOnce PVC：
+            # - name: state-data
+            #   mountPath: /var/lib/kube-image-watch
+      volumes:
+        - name: config
+          configMap:
+            name: kube-image-watch-config
+        # - name: state-data
+        #   persistentVolumeClaim:
+        #     claimName: kube-image-watch-state

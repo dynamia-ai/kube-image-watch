@@ -1,0 +1,95 @@
+replicaCount: 1
+
+image:
+  repository: ghcr.io/dynamia-ai/kube-image-watch
+  pullPolicy: IfNotPresent
+  tag: ""
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""
+
+rbac:
+  create: true
+  additionalNamespaces: []
+
+feishu:
+  existingSecret: ""
+  webhookURLKey: "webhook-url"
+  secretKey: "webhook-secret"
+  webhookURL: ""
+  secret: ""
+
+config:
+  cluster:
+    name: my-cluster
+    kubeconfig: ""
+    context: ""
+  tracker:
+    debounceWindow: 10s
+    maxWait: 30s
+    resyncPeriod: 10m
+    apiProbeInterval: 30s
+    staleThreshold: 90s
+    notifyOnStartup: false
+    notifyWorkloadLifecycle: true
+    timezone: Asia/Shanghai
+  summary:
+    dailyAt: ""
+  server:
+    enabled: true
+    listenAddr: ":8080"
+  log:
+    level: info
+    format: json
+  notifier:
+    feishu:
+      titlePrefix: ""
+      timeout: 10s
+      rateLimitPerSecond: 2
+      rateLimitPerMinute: 60
+      maxChangePagesPerFlush: 5
+      maxSummaryPages: 5
+      allowInsecureHTTP: false
+  targets: []
+
+persistence:
+  enabled: false
+  storageClassName: ""
+  size: 1Gi
+  mountPath: /var/lib/kube-image-watch
+  stateFileName: state.json
+
+podAnnotations: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 200m
+    memory: 256Mi
+
+nodeSelector: {}
+
+tolerations: []
+
+affinity: {}

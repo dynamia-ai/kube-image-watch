@@ -1,0 +1,6 @@
+apiVersion: v2
+name: kube-image-watch
+description: Read-only Kubernetes workload image watcher and Feishu Card 2.0 notifier
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

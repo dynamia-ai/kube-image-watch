@@ -1,0 +1,143 @@
+# kube-image-watch
+
+`kube-image-watch` 是面向共享测试与生产环境的只读 Kubernetes 镜像变更监控与飞书通知服务。服务持续观测指定命名空间内 `Deployment`、`DaemonSet`、`StatefulSet` 的期望镜像声明与所属活跃 Pod 实际运行分布，在抑制扩缩容和常规重启噪声的同时，把真实的镜像版本变更与版本总览推送至飞书群自定义机器人。
+
+详细架构与状态机边界见 [设计方案](docs/design.md)。
+
+## 核心能力
+
+- 双层运行快照：同时展示 Workload `spec.template` 声明的期望镜像与沿完整控制器 `ownerReferences` 属主链聚合的活跃 Pod 运行分布，清晰区分整体 `Ready` 与目标版本 `UpdatedReady`，直观暴露 `ImagePullBackOff` 或 `StatefulSet` 分区更新中的新旧并存状态。
+- 精确识别镜像变更：支持 Spec 镜像引用变更（`SpecUpdated`）与可变 Tag（如 `:latest`、`-dev`）目标 revision 运行态摘要变更（`DigestUpdated`），严格隔离无控制器属主的临时调试 Pod。
+- 防误报基线协调：内置四步启动屏障、冷启动及慢拉取首摘要静默锁存、同名 Workload 重建 UID 切换基线保留，以及多副本混跑下的采样完备性统一不变式。
+- 可靠异步飞书投递：支持飞书自定义机器人 Webhook v2、HMAC-SHA256 动态加签、Card JSON 2.0、按容器项 18 KiB 安全切页、按页增量提交基线、双窗口共享限流器，以及 `5xx`/超时后的粘性待确认页重试收敛。
+- 逐资源流健康观测：解耦 `/version` API 探针与各监控命名空间 6 类 Informer 的 Watch 流健康状态，流持续异常超过阈值自动将快照标记为 `stale` 并使 `/readyz` 返回 `503`。
+
+## 快速开始
+
+### 构建与检查
+
+```bash
+make build
+make test
+make lint
+make helm-lint
+```
+
+### 校验配置
+
+无需飞书 Webhook 凭据即可在本地或 CI 中校验集群与规则语法：
+
+```bash
+./bin/kube-image-watch validate --config configs/example.yaml --skip-notifier
+```
+
+若需同时校验飞书 Webhook 与加签环境变量配置，去掉 `--skip-notifier` 并传入对应环境变量：
+
+```bash
+export FEISHU_WEBHOOK_URL="https://open.feishu.cn/open-apis/bot/v2/hook/<token>"
+export FEISHU_WEBHOOK_SECRET="<secret>"
+./bin/kube-image-watch validate --config configs/example.yaml
+```
+
+### 查看当前集群镜像快照
+
+`snapshot` 子命令默认全程只读、不要求配置飞书凭据，适合随时核查当前集群各服务实际运行镜像版本：
+
+```bash
+# 表格输出（展示期望镜像、目标版本就绪数与各组 Pod 实际运行摘要，默认同步超时 30s）
+./bin/kube-image-watch snapshot --config configs/example.yaml --format table --timeout 30s
+
+# JSON 输出（结构与 HTTP /api/v1/snapshot 完全一致）
+./bin/kube-image-watch snapshot --config configs/example.yaml --format json
+```
+
+如需一次性将当前版本总览卡片推送至飞书群，可附加 `--notify`。
+
+### 常驻监听与本地演练
+
+本地 Dry-Run 模式将变更明细与总览快照以结构化 JSON 预览输出到标准输出，不要求飞书凭据，也不会写入或锁定状态文件：
+
+```bash
+./bin/kube-image-watch watch --config configs/example.yaml --dry-run
+```
+
+正式常驻监听：
+
+```bash
+export FEISHU_WEBHOOK_URL="https://open.feishu.cn/open-apis/bot/v2/hook/<token>"
+export FEISHU_WEBHOOK_SECRET="<secret>"
+./bin/kube-image-watch watch --config configs/example.yaml
+```
+
+## HTTP 只读接口
+
+`server.enabled: true` 时（集群外默认绑定 `127.0.0.1:8080`）：
+
+- `GET /healthz`：进程存活检查，返回 `200 OK`。
+- `GET /readyz`：就绪与新鲜度检查；仅当初始缓存同步完成且 `syncStatus == "synced"` 时返回 `200 OK`，同步中、进入 `stale` 或优雅退出期间返回 `503 Service Unavailable`。
+- `GET /api/v1/snapshot`：返回完整 `ClusterSnapshot` JSON；当 `syncStatus == "stale"` 时附带响应头 `X-Snapshot-Stale: true`。
+
+## 集群内部署
+
+### 使用 Helm Chart 安装（推荐）
+
+仓库内置通用 Helm Chart（[`charts/kube-image-watch`](charts/kube-image-watch)），会自动从 `config.targets`（以及 `rbac.additionalNamespaces`）提取去重后的目标命名空间，仅为这些命名空间生成最小只读 `Role` 与 `RoleBinding`，不创建任何 `ClusterRole`。
+
+准备 `values.yaml`：
+
+```yaml
+image:
+  repository: ghcr.io/dynamia-ai/kube-image-watch
+  tag: v0.1.0
+
+feishu:
+  webhookURL: "https://open.feishu.cn/open-apis/bot/v2/hook/<token>"
+  secret: "<secret>"
+  # 生产环境也可改用预先创建的 Secret：
+  # existingSecret: "my-feishu-secret"
+  # webhookURLKey: "webhook-url"
+  # secretKey: "webhook-secret"
+
+persistence:
+  enabled: false # 若集群具备动态 ReadWriteOnce PV 且需跨重启保留基线，可设为 true
+
+config:
+  cluster:
+    name: gpu-staging
+  tracker:
+    notifyOnStartup: false
+  targets:
+    - namespace: ml-system
+      kinds: [Deployment]
+      names: [gpu-scheduler]
+      containers: [scheduler-extender]
+      displayName: GPU Scheduler
+    - namespace: ml-system
+      kinds: [DaemonSet]
+      names: [gpu-device-plugin]
+      displayName: GPU Device Plugin
+    - namespace: app-system
+      kinds: [Deployment, StatefulSet]
+      names: [model-api, web-ui, postgresql]
+```
+
+执行安装或升级：
+
+```bash
+helm upgrade --install kube-image-watch ./charts/kube-image-watch \
+  --namespace kube-image-watch \
+  --create-namespace \
+  -f values.yaml
+```
+
+### 使用静态 Kubernetes 清单安装
+
+也可参考 [`deploy/Dockerfile`](deploy/Dockerfile) 构建最小非 root 镜像（支持 `linux/amd64` 与 `linux/arm64` 跨架构编译），并使用 [`deploy/k8s/manifests.yaml`](deploy/k8s/manifests.yaml) 部署到集群内：
+
+- 最小权限 RBAC：仅为配置的各目标命名空间授予 `apps` 组 `deployments`、`daemonsets`、`statefulsets`、`replicasets`、`controllerrevisions` 与核心组 `pods` 的 `get`、`list`、`watch` 只读权限。
+- 探针地址：集群内 `ConfigMap` 显式将 `server.listenAddr` 覆盖为 `":8080"` 供 kubelet 探针访问，默认不创建对外 `Service` 或 `Ingress`。
+- 状态持久化与单写者策略：启用 `state.file` 挂载 PVC 时，进程启动会对 `<state.file>.lock` 获取排他 `flock` 并校验 `ClusterIdentity`，`Deployment` 必须保持 `replicas: 1` 与 `strategy.type: Recreate`。
+
+## 许可证
+
+本项目基于 [Apache License 2.0](LICENSE) 开源。

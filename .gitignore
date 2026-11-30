@@ -1,0 +1,25 @@
+# Binaries and build artifacts
+/bin/
+/dist/
+/kube-image-watch
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Test artifacts
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Runtime state and lock files
+*.lock
+state.json
+
+# Editor and OS files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
