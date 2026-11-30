@@ -328,6 +328,80 @@ func TestSummaryCardsOmissionNoticeStaysWithinBudget(t *testing.T) {
 	assert.Contains(t, string(rawBytes), "/api/v1/snapshot")
 }
 
+func TestMixedChangeCardAndHelmSummaryRenderingWithinBudget(t *testing.T) {
+	now := time.Date(2026, 11, 28, 15, 0, 0, 0, time.UTC)
+
+	batch := model.ChangeBatch{
+		BatchID:     "chg-mixed-1",
+		ClusterName: "gpu-staging",
+		GeneratedAt: now,
+		Timezone:    "Asia/Shanghai",
+		Items: append(makeLargeChangeItems(1), model.ChangeItem{
+			Kind: model.ChangeHelmChartUpdated,
+			Helm: &model.HelmChangeSummary{
+				Key:                  model.HelmReleaseKey{Namespace: "ml-system", Name: "gpu-stack"},
+				DisplayName:          "GPU Stack",
+				OldRevision:          1,
+				OldStatus:            "deployed",
+				OldChartName:         "gpu-stack",
+				OldChartVersion:      "0.1.0",
+				OldAppVersion:        "v1.0.0",
+				NewRevision:          2,
+				NewStatus:            "deployed",
+				NewChartName:         "gpu-stack",
+				NewChartVersion:      "0.2.0",
+				NewAppVersion:        "v1.1.0",
+				Description:          "Upgrade complete",
+				DeployedRevision:     2,
+				DeployedChartName:    "gpu-stack",
+				DeployedChartVersion: "0.2.0",
+				DeployedAppVersion:   "v1.1.0",
+			},
+		}),
+	}
+	pages, hasMore, err := feishu.BuildChangePages(batch, "", 5)
+	require.NoError(t, err)
+	assert.False(t, hasMore)
+	require.Len(t, pages, 1)
+
+	card := feishu.RenderChangeCard(pages[0], "")
+	assert.Contains(t, card.Header.Title.Content, "K8s 镜像与 Helm 变更通知")
+	rawCard, err := feishu.MarshalEnvelopeBytes(card, now, "sec", false)
+	require.NoError(t, err)
+	assert.LessOrEqual(t, len(rawCard), feishu.MaxPayloadBytes)
+	assert.Contains(t, string(rawCard), "工作负载镜像变更")
+	assert.Contains(t, string(rawCard), "Helm Release 变更")
+	assert.Contains(t, string(rawCard), "gpu-stack-0.1.0 (rev 1)")
+	assert.Contains(t, string(rawCard), "gpu-stack-0.2.0 (rev 2)")
+
+	summaryCards, err := feishu.BuildSummaryCards(model.ClusterSnapshot{
+		ClusterName:  "gpu-staging",
+		SyncStatus:   model.SyncStatusSynced,
+		APIReachable: true,
+		GeneratedAt:  now,
+		HelmReleases: []model.HelmReleaseSnapshot{
+			{
+				Key:                  model.HelmReleaseKey{Namespace: "ml-system", Name: "gpu-stack"},
+				LatestRevision:       55,
+				LatestStatus:         "failed",
+				LatestChartName:      "gpu-stack",
+				LatestChartVersion:   "0.3.0",
+				LatestAppVersion:     "v1.2.0",
+				LatestDescription:    "Upgrade failed: webhook timeout",
+				DeployedRevision:     54,
+				DeployedChartName:    "gpu-stack",
+				DeployedChartVersion: "0.2.0",
+				DeployedAppVersion:   "v1.1.0",
+			},
+		},
+	}, "Asia/Shanghai", "", 5)
+	require.NoError(t, err)
+	require.Len(t, summaryCards, 1)
+	assert.Equal(t, "orange", summaryCards[0].Header.Template)
+	assert.Contains(t, summaryCards[0].Header.Title.Content, "Helm Release 版本总览")
+	assert.Contains(t, summaryCards[0].Body.Elements[0].Content, "gpu-stack-0.2.0 (rev 54, deployed)")
+}
+
 func makeLargeChangeItems(n int) []model.ChangeItem {
 	items := make([]model.ChangeItem, 0, n)
 	for i := range n {

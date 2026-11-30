@@ -172,6 +172,102 @@ func (m *Matcher) CanMatchKey(key model.WorkloadKey) (MatchedRule, bool) {
 	return MatchedRule{}, false
 }
 
+// MatchedHelmRule describes the winning HelmTargetRule for a Helm release.
+type MatchedHelmRule struct {
+	DisplayName  string
+	NotifyOn     config.HelmNotifyOn
+	NotifyFailed bool
+}
+
+type compiledHelmRule struct {
+	namespace       string
+	releases        map[string]struct{}
+	excludeReleases map[string]struct{}
+	displayName     string
+	notifyOn        config.HelmNotifyOn
+	notifyFailed    bool
+}
+
+// HelmMatcher evaluates HelmTargetRule slices using First-Match-Wins semantics.
+type HelmMatcher struct {
+	rules      []compiledHelmRule
+	namespaces []string
+}
+
+// NewHelmMatcher compiles Helm target rules into a HelmMatcher.
+func NewHelmMatcher(rules []config.HelmTargetRule) (*HelmMatcher, error) {
+	compiled := make([]compiledHelmRule, 0, len(rules))
+	nsSet := make(map[string]struct{}, len(rules))
+
+	for i, r := range rules {
+		if r.Namespace == "" {
+			return nil, fmt.Errorf("helmTargets[%d].namespace is required", i)
+		}
+		notifyOn := r.NotifyOn
+		if notifyOn == "" {
+			notifyOn = config.HelmNotifyOnChart
+		}
+		if notifyOn != config.HelmNotifyOnChart && notifyOn != config.HelmNotifyOnRevision {
+			return nil, fmt.Errorf("helmTargets[%d].notifyOn %q is invalid: must be chart or revision", i, r.NotifyOn)
+		}
+
+		nsSet[r.Namespace] = struct{}{}
+		compiled = append(compiled, compiledHelmRule{
+			namespace:       r.Namespace,
+			releases:        toSet(r.Releases),
+			excludeReleases: toSet(r.ExcludeReleases),
+			displayName:     r.DisplayName,
+			notifyOn:        notifyOn,
+			notifyFailed:    r.NotifyFailedEnabled(),
+		})
+	}
+
+	namespaces := make([]string, 0, len(nsSet))
+	for ns := range nsSet {
+		namespaces = append(namespaces, ns)
+	}
+	slices.Sort(namespaces)
+
+	return &HelmMatcher{
+		rules:      compiled,
+		namespaces: namespaces,
+	}, nil
+}
+
+// Namespaces returns the sorted deduplicated list of namespaces referenced by Helm target rules.
+func (m *HelmMatcher) Namespaces() []string {
+	if m == nil {
+		return nil
+	}
+	return slices.Clone(m.namespaces)
+}
+
+// Match evaluates Helm rules in configuration order and returns the first matching rule.
+func (m *HelmMatcher) Match(key model.HelmReleaseKey) (MatchedHelmRule, bool) {
+	if m == nil {
+		return MatchedHelmRule{}, false
+	}
+	for _, r := range m.rules {
+		if r.namespace != key.Namespace {
+			continue
+		}
+		if len(r.releases) > 0 {
+			if _, ok := r.releases[key.Name]; !ok {
+				continue
+			}
+		}
+		if _, excluded := r.excludeReleases[key.Name]; excluded {
+			continue
+		}
+		return MatchedHelmRule{
+			DisplayName:  r.displayName,
+			NotifyOn:     r.notifyOn,
+			NotifyFailed: r.notifyFailed,
+		}, true
+	}
+	return MatchedHelmRule{}, false
+}
+
 func toSet(items []string) map[string]struct{} {
 	if len(items) == 0 {
 		return nil

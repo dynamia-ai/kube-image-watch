@@ -144,12 +144,31 @@ func TestFormatSnapshotTable(t *testing.T) {
 				},
 			},
 		},
+		HelmReleases: []model.HelmReleaseSnapshot{
+			{
+				Key:                  model.HelmReleaseKey{Namespace: "ml-system", Name: "gpu-stack"},
+				DisplayName:          "GPU Stack",
+				LatestRevision:       55,
+				LatestStatus:         "failed",
+				LatestChartName:      "gpu-stack",
+				LatestChartVersion:   "0.3.0",
+				LatestAppVersion:     "v1.2.0",
+				LatestDescription:    "Upgrade failed",
+				LatestUpdatedAt:      t0,
+				DeployedRevision:     54,
+				DeployedChartName:    "gpu-stack",
+				DeployedChartVersion: "0.2.0",
+			},
+		},
 	}
 	require.NoError(t, app.FormatSnapshotTable(&tableBuf, snap, "Asia/Shanghai"))
 	rendered := tableBuf.String()
 	assert.Contains(t, rendered, "ImagePullBackOff")
 	assert.Contains(t, rendered, "0/1 | 1/1")
 	assert.Contains(t, rendered, "已执行 1/1")
+	assert.Contains(t, rendered, "HELM RELEASE")
+	assert.Contains(t, rendered, "ml-system/gpu-stack (GPU Stack)")
+	assert.Contains(t, rendered, "active=rev 54 (gpu-stack-0.2.0)")
 }
 
 func TestLoggerSanitizesErrorAnyAndStringPreservingDiagnostics(t *testing.T) {

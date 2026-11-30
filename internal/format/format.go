@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dynamia-ai/kube-image-watch/internal/image"
 	"github.com/dynamia-ai/kube-image-watch/internal/model"
@@ -149,6 +150,20 @@ func SanitizeText(text string, secrets ...string) string {
 		return matched
 	})
 	return out
+}
+
+// SanitizeAndTruncate scrubs sensitive tokens/URLs, collapses multi-line whitespace, and caps rune length.
+func SanitizeAndTruncate(text string, maxRunes int, secrets ...string) string {
+	sanitized := SanitizeText(text, secrets...)
+	collapsed := strings.Join(strings.Fields(sanitized), " ")
+	if collapsed == "" || maxRunes <= 0 {
+		return collapsed
+	}
+	if utf8.RuneCountInString(collapsed) <= maxRunes {
+		return collapsed
+	}
+	runes := []rune(collapsed)
+	return string(runes[:maxRunes]) + "..."
 }
 
 // SanitizeError clones *url.Error with a redacted URL and recursively sanitizes wrapped error messages

@@ -658,6 +658,221 @@ func TestColdStartWarmRecoveryLabelSelectorAndClusterMismatch(t *testing.T) {
 	}
 }
 
+func TestHelmTransientSuppressionNotifyModesFailedFallbackAndMixedBatchCoalescing(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	fc := clocktest.NewFakeClock(time.Date(2026, 11, 28, 18, 0, 0, 0, time.UTC))
+	wKey := model.WorkloadKey{Namespace: "ml-system", Kind: model.KindDeployment, Name: "gpu-scheduler"}
+	relChartOnly := model.HelmReleaseKey{Namespace: "ml-system", Name: "chart-only-rel"}
+	relRevMode := model.HelmReleaseKey{Namespace: "ml-system", Name: "rev-mode-rel"}
+	relNoFail := model.HelmReleaseKey{Namespace: "ml-system", Name: "silent-fail-rel"}
+
+	src := newFakeWorkloadSource([]model.WorkloadSnapshot{
+		singleCtrWorkload(wKey, "u-sched", "scheduler:v1.0.0", []string{digA}, 1, 1, 1),
+	}, nil)
+	src.SetInitialHelm([]model.HelmReleaseSnapshot{
+		makeHelmSnap(relChartOnly, 1, "deployed", "chart-a", "0.1.0", "v1.0", 1, "chart-a", "0.1.0", 0, ""),
+		makeHelmSnap(relNoFail, 1, "deployed", "chart-nf", "0.1.0", "v1.0", 1, "chart-nf", "0.1.0", 0, ""),
+	})
+
+	failFalse := false
+	helmRules := []config.HelmTargetRule{
+		{Namespace: "ml-system", Releases: []string{"chart-only-rel"}, NotifyOn: config.HelmNotifyOnChart},
+		{Namespace: "ml-system", Releases: []string{"rev-mode-rel"}, NotifyOn: config.HelmNotifyOnRevision},
+		{Namespace: "ml-system", Releases: []string{"silent-fail-rel"}, NotifyOn: config.HelmNotifyOnChart, NotifyFailed: &failFalse},
+	}
+
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "helm-state.json")
+	fs, err := state.NewFileStore(statePath)
+	require.NoError(t, err)
+	defer func() { _ = fs.Close() }()
+
+	rec := newRecordingNotifier()
+	coord := startTestCoordinatorWithHelm(
+		ctx,
+		t,
+		fc,
+		src,
+		rec,
+		fs,
+		[]config.TargetRule{{Namespace: "ml-system"}},
+		helmRules,
+		5,
+		true,
+		true,
+	)
+
+	// 1. Brand-new release in pending-install (LatestRevision == 0) MUST NOT notify until settled!
+	src.EmitHelm(model.HelmReleaseSnapshot{
+		Key:             relRevMode,
+		PendingRevision: 1,
+		PendingStatus:   "pending-install",
+	})
+	require.NoError(t, coord.Sync(ctx))
+	fc.Advance(15 * time.Second)
+	require.NoError(t, coord.WaitIdle(ctx))
+	assert.Empty(t, rec.SentPages())
+
+	// Settles to deployed rev 1 -> emits HelmReleaseAdded.
+	src.EmitHelm(makeHelmSnap(relRevMode, 1, "deployed", "gpu-stack", "0.1.0", "v0.1.0", 1, "gpu-stack", "0.1.0", 0, ""))
+	require.NoError(t, coord.Sync(ctx))
+	fc.Advance(10 * time.Second)
+	require.NoError(t, coord.WaitIdle(ctx))
+	require.Len(t, rec.SentPages(), 1)
+	assert.Equal(t, model.ChangeHelmReleaseAdded, rec.SentPages()[0].Items[0].Kind)
+
+	// 2. Same-chart values-only upgrade (rev 1 -> rev 2):
+	//    - pending-upgrade suppressed;
+	//    - chart-only-rel (notifyOn: chart) stays SILENT;
+	//    - rev-mode-rel (notifyOn: revision) emits HelmRevisionUpdated!
+	src.EmitHelm(makeHelmSnap(relRevMode, 1, "deployed", "gpu-stack", "0.1.0", "v0.1.0", 1, "gpu-stack", "0.1.0", 2, "pending-upgrade"))
+	require.NoError(t, coord.Sync(ctx))
+	fc.Advance(15 * time.Second)
+	require.NoError(t, coord.WaitIdle(ctx))
+	assert.Len(t, rec.SentPages(), 1) // still 1: pending-upgrade suppressed!
+
+	src.EmitHelm(makeHelmSnap(relChartOnly, 2, "deployed", "chart-a", "0.1.0", "v1.0", 2, "chart-a", "0.1.0", 0, ""))
+	src.EmitHelm(makeHelmSnap(relRevMode, 2, "deployed", "gpu-stack", "0.1.0", "v0.1.0", 2, "gpu-stack", "0.1.0", 0, ""))
+	require.NoError(t, coord.Sync(ctx))
+	fc.Advance(10 * time.Second)
+	require.NoError(t, coord.WaitIdle(ctx))
+	require.Len(t, rec.SentPages(), 2)
+	require.Len(t, rec.SentPages()[1].Items, 1) // ONLY rev-mode-rel!
+	assert.Equal(t, model.ChangeHelmRevisionUpdated, rec.SentPages()[1].Items[0].Kind)
+	assert.Equal(t, "rev-mode-rel", rec.SentPages()[1].Items[0].Helm.Key.Name)
+
+	// 3. notifyFailed: true vs false (rev 3 failed while rev 2 remains deployed):
+	src.EmitHelm(makeHelmSnap(relChartOnly, 3, "failed", "chart-a", "0.2.0", "v2.0", 2, "chart-a", "0.1.0", 0, ""))
+	src.EmitHelm(makeHelmSnap(relNoFail, 2, "failed", "chart-nf", "0.2.0", "v2.0", 1, "chart-nf", "0.1.0", 0, ""))
+	require.NoError(t, coord.Sync(ctx))
+	fc.Advance(10 * time.Second)
+	require.NoError(t, coord.WaitIdle(ctx))
+	require.Len(t, rec.SentPages(), 3)
+	require.Len(t, rec.SentPages()[2].Items, 1) // silent-fail-rel suppressed!
+	failItem := rec.SentPages()[2].Items[0]
+	assert.Equal(t, model.ChangeHelmReleaseFailed, failItem.Kind)
+	assert.Equal(t, "chart-only-rel", failItem.Helm.Key.Name)
+	assert.Equal(t, 3, failItem.Helm.NewRevision)
+	assert.Equal(t, 2, failItem.Helm.DeployedRevision)
+	assert.Equal(t, "0.1.0", failItem.Helm.DeployedChartVersion)
+
+	// Verify rendered Feishu card for HelmReleaseFailed uses orange header and shows active deployed rev 2!
+	failedCard := feishu.RenderChangeCard(rec.SentPages()[2], "")
+	assert.Equal(t, "orange", failedCard.Header.Template)
+	assert.Contains(t, failedCard.Body.Elements[0].Content, "chart-a-0.1.0 (rev 2, status=deployed)")
+
+	// 4. Same debounce window: helm upgrade updates BOTH Workload image AND Helm Chart version -> merged into ONE batch!
+	src.Emit(singleCtrWorkload(wKey, "u-sched", "scheduler:v1.1.0", []string{digB}, 1, 1, 1))
+	src.EmitHelm(makeHelmSnap(relRevMode, 3, "deployed", "gpu-stack", "0.2.0", "v0.2.0", 3, "gpu-stack", "0.2.0", 0, ""))
+	require.NoError(t, coord.Sync(ctx))
+	fc.Advance(10 * time.Second)
+	require.NoError(t, coord.WaitIdle(ctx))
+	require.Len(t, rec.SentPages(), 4)
+	mixedPage := rec.SentPages()[3]
+	require.Len(t, mixedPage.Items, 2)
+	assert.Equal(t, model.ChangeSpecUpdated, mixedPage.Items[0].Kind)
+	assert.Equal(t, model.ChangeHelmChartUpdated, mixedPage.Items[1].Kind)
+
+	// 4b. Helm --history-max pruning of old superseded revision (LatestRevision & DeployedRevision stay 3) -> ZERO false alert!
+	src.EmitHelm(makeHelmSnap(relRevMode, 3, "deployed", "gpu-stack", "0.2.0", "v0.2.0", 3, "gpu-stack", "0.2.0", 0, ""))
+	require.NoError(t, coord.Sync(ctx))
+	fc.Advance(15 * time.Second)
+	require.NoError(t, coord.WaitIdle(ctx))
+	assert.Len(t, rec.SentPages(), 4)
+
+	// 5. Transient uninstalling suppressed, then complete secret removal emits HelmReleaseRemoved!
+	src.EmitHelm(makeHelmSnap(relRevMode, 2, "superseded", "gpu-stack", "0.1.0", "v0.1.0", 0, "", "", 3, "uninstalling"))
+	require.NoError(t, coord.Sync(ctx))
+	fc.Advance(5 * time.Second)
+	src.EmitHelmRemoved(relRevMode)
+	require.NoError(t, coord.Sync(ctx))
+	fc.Advance(10 * time.Second)
+	require.NoError(t, coord.WaitIdle(ctx))
+	require.Len(t, rec.SentPages(), 5)
+	require.Len(t, rec.SentPages()[4].Items, 1)
+	assert.Equal(t, model.ChangeHelmReleaseRemoved, rec.SentPages()[4].Items[0].Kind)
+}
+
+func TestHelmPersistedRecoveryAndTargetsFingerprintUpdate(t *testing.T) {
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "state.json")
+	fc := clocktest.NewFakeClock(time.Date(2026, 11, 28, 19, 0, 0, 0, time.UTC))
+
+	rel1 := model.HelmReleaseKey{Namespace: "ml-system", Name: "rel-1"}
+	rel2 := model.HelmReleaseKey{Namespace: "ml-system", Name: "rel-2"}
+
+	// 1. Cold start persists Helm baseline (including an already-failed revision 55 so restart won't re-alert rev 55!).
+	{
+		ctx, cancel := context.WithCancel(context.Background())
+		src := newFakeWorkloadSource(nil, nil)
+		src.SetInitialHelm([]model.HelmReleaseSnapshot{
+			makeHelmSnap(rel1, 55, "failed", "rel-1", "1.1.0", "v1.1", 54, "rel-1", "1.0.0", 0, ""),
+		})
+		fs, err := state.NewFileStore(stateFile)
+		require.NoError(t, err)
+		rec := newRecordingNotifier()
+		_ = startTestCoordinatorWithHelm(
+			ctx,
+			t,
+			fc,
+			src,
+			rec,
+			fs,
+			nil,
+			[]config.HelmTargetRule{{Namespace: "ml-system", Releases: []string{"rel-1"}}},
+			5,
+			true,
+			true,
+		)
+		fc.Advance(15 * time.Second)
+		assert.Empty(t, rec.SentPages())
+		cancel()
+		require.NoError(t, fs.Close())
+	}
+
+	// 2. Warm restart expanding helmTargets to entire ml-system (targetsFingerprint changed!):
+	//    - newly matched rel-2 is silently baselined (zero HelmReleaseAdded spam);
+	//    - rel-1 upgraded from deployed 1.0.0 -> 1.2.0 while offline -> accurately notifies HelmChartUpdated!
+	{
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		src := newFakeWorkloadSource(nil, nil)
+		src.SetInitialHelm([]model.HelmReleaseSnapshot{
+			makeHelmSnap(rel1, 56, "deployed", "rel-1", "1.2.0", "v1.2", 56, "rel-1", "1.2.0", 0, ""),
+			makeHelmSnap(rel2, 3, "deployed", "rel-2", "0.5.0", "v0.5", 3, "rel-2", "0.5.0", 0, ""),
+		})
+		fs, err := state.NewFileStore(stateFile)
+		require.NoError(t, err)
+		defer func() { _ = fs.Close() }()
+		rec := newRecordingNotifier()
+
+		coord := startTestCoordinatorWithHelm(
+			ctx,
+			t,
+			fc,
+			src,
+			rec,
+			fs,
+			nil,
+			[]config.HelmTargetRule{{Namespace: "ml-system"}},
+			5,
+			true,
+			true,
+		)
+		fc.Advance(10 * time.Second)
+		require.NoError(t, coord.WaitIdle(ctx))
+
+		require.Len(t, rec.SentPages(), 1)
+		require.Len(t, rec.SentPages()[0].Items, 1)
+		assert.Equal(t, model.ChangeHelmChartUpdated, rec.SentPages()[0].Items[0].Kind)
+		assert.Equal(t, "rel-1", rec.SentPages()[0].Items[0].Helm.Key.Name)
+		assert.Equal(t, "1.0.0", rec.SentPages()[0].Items[0].Helm.OldChartVersion)
+		assert.Equal(t, "1.2.0", rec.SentPages()[0].Items[0].Helm.NewChartVersion)
+	}
+}
+
 func startTestCoordinator(
 	ctx context.Context,
 	t *testing.T,
@@ -695,6 +910,78 @@ func startTestCoordinator(
 		_ = coord.Run(ctx)
 	}()
 	return coord
+}
+
+func startTestCoordinatorWithHelm(
+	ctx context.Context,
+	t *testing.T,
+	fc *clocktest.FakeClock,
+	src *fakeWorkloadSource,
+	notif notify.Notifier,
+	store state.Store,
+	rules []config.TargetRule,
+	helmRules []config.HelmTargetRule,
+	maxPages int,
+	notifyWorkloadLifecycle, notifyHelmLifecycle bool,
+) *tracker.Coordinator {
+	t.Helper()
+	cfg := config.DefaultConfig()
+	cfg.Cluster.Name = "test-cluster"
+	cfg.Tracker.NotifyWorkloadLifecycle = notifyWorkloadLifecycle
+	cfg.Tracker.NotifyHelmLifecycle = &notifyHelmLifecycle
+	cfg.Targets = rules
+	cfg.HelmTargets = helmRules
+
+	m, err := matcher.New(rules)
+	require.NoError(t, err)
+	hm, err := matcher.NewHelmMatcher(helmRules)
+	require.NoError(t, err)
+	src.SetMatcher(m)
+
+	coord, err := tracker.NewCoordinator(tracker.Options{
+		ClusterIdentity:    model.ClusterIdentity{Name: "test-cluster", APIServer: "https://127.0.0.1:6443"},
+		TargetsFingerprint: cfg.TargetsFingerprint(),
+		TrackerCfg:         cfg.Tracker,
+		MaxPagesPerFlush:   maxPages,
+		Matcher:            m,
+		HelmMatcher:        hm,
+		Source:             src,
+		Notifier:           notif,
+		StateStore:         store,
+		Clock:              fc,
+	})
+	require.NoError(t, err)
+	require.NoError(t, coord.Bootstrap(ctx))
+	go func() {
+		_ = coord.Run(ctx)
+	}()
+	return coord
+}
+
+func makeHelmSnap(
+	key model.HelmReleaseKey,
+	latestRev int,
+	latestStatus, latestChart, latestVer, appVer string,
+	deployedRev int,
+	deployedChart, deployedVer string,
+	pendingRev int,
+	pendingStatus string,
+) model.HelmReleaseSnapshot {
+	return model.HelmReleaseSnapshot{
+		Key:                  key,
+		LatestRevision:       latestRev,
+		LatestStatus:         latestStatus,
+		LatestChartName:      latestChart,
+		LatestChartVersion:   latestVer,
+		LatestAppVersion:     appVer,
+		LatestDescription:    "status=" + latestStatus,
+		DeployedRevision:     deployedRev,
+		DeployedChartName:    deployedChart,
+		DeployedChartVersion: deployedVer,
+		DeployedAppVersion:   appVer,
+		PendingRevision:      pendingRev,
+		PendingStatus:        pendingStatus,
+	}
 }
 
 func singleCtrWorkload(
@@ -744,12 +1031,15 @@ func twoCtrWorkload(key model.WorkloadKey, uid, mainImg, sidecarImg string) mode
 }
 
 type fakeWorkloadSource struct {
-	mu      sync.Mutex
-	matcher *matcher.Matcher
-	initial []model.WorkloadSnapshot
-	rawKeys map[model.WorkloadKey]bool
-	labels  map[model.WorkloadKey]map[string]string
-	ch      chan kube.WorkloadUpdateEvent
+	mu          sync.Mutex
+	matcher     *matcher.Matcher
+	initial     []model.WorkloadSnapshot
+	initialHelm []model.HelmReleaseSnapshot
+	rawKeys     map[model.WorkloadKey]bool
+	rawHelmKeys map[model.HelmReleaseKey]bool
+	labels      map[model.WorkloadKey]map[string]string
+	ch          chan kube.WorkloadUpdateEvent
+	helmCh      chan kube.HelmReleaseUpdateEvent
 }
 
 func newFakeWorkloadSource(initial []model.WorkloadSnapshot, labelsByKey map[model.WorkloadKey]map[string]string) *fakeWorkloadSource {
@@ -762,10 +1052,12 @@ func newFakeWorkloadSource(initial []model.WorkloadSnapshot, labelsByKey map[mod
 		lbls[k] = v
 	}
 	return &fakeWorkloadSource{
-		initial: initial,
-		rawKeys: rk,
-		labels:  lbls,
-		ch:      make(chan kube.WorkloadUpdateEvent, 256),
+		initial:     initial,
+		rawKeys:     rk,
+		rawHelmKeys: make(map[model.HelmReleaseKey]bool),
+		labels:      lbls,
+		ch:          make(chan kube.WorkloadUpdateEvent, 256),
+		helmCh:      make(chan kube.HelmReleaseUpdateEvent, 256),
 	}
 }
 
@@ -789,10 +1081,27 @@ func (f *fakeWorkloadSource) ListMatchedWorkloads(observedAt time.Time) []model.
 	return out
 }
 
+func (f *fakeWorkloadSource) ListMatchedHelmReleases(observedAt time.Time) []model.HelmReleaseSnapshot {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]model.HelmReleaseSnapshot, len(f.initialHelm))
+	for i, hr := range f.initialHelm {
+		hr.ObservedAt = observedAt
+		out[i] = hr
+	}
+	return out
+}
+
 func (f *fakeWorkloadSource) HasRawWorkload(key model.WorkloadKey) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.rawKeys[key]
+}
+
+func (f *fakeWorkloadSource) HasRawHelmRelease(key model.HelmReleaseKey) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.rawHelmKeys[key]
 }
 
 func (f *fakeWorkloadSource) MatchWorkloadRule(key model.WorkloadKey) (matcher.MatchedRule, bool) {
@@ -812,6 +1121,34 @@ func (f *fakeWorkloadSource) MatchWorkloadRule(key model.WorkloadKey) (matcher.M
 
 func (f *fakeWorkloadSource) Updates() <-chan kube.WorkloadUpdateEvent {
 	return f.ch
+}
+
+func (f *fakeWorkloadSource) HelmUpdates() <-chan kube.HelmReleaseUpdateEvent {
+	return f.helmCh
+}
+
+func (f *fakeWorkloadSource) SetInitialHelm(releases []model.HelmReleaseSnapshot) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.initialHelm = slices.Clone(releases)
+	for _, hr := range releases {
+		f.rawHelmKeys[hr.Key] = true
+	}
+}
+
+func (f *fakeWorkloadSource) EmitHelm(snap model.HelmReleaseSnapshot) {
+	f.mu.Lock()
+	f.rawHelmKeys[snap.Key] = true
+	f.mu.Unlock()
+	cp := snap
+	f.helmCh <- kube.HelmReleaseUpdateEvent{Key: snap.Key, Snapshot: &cp, Exists: true}
+}
+
+func (f *fakeWorkloadSource) EmitHelmRemoved(key model.HelmReleaseKey) {
+	f.mu.Lock()
+	delete(f.rawHelmKeys, key)
+	f.mu.Unlock()
+	f.helmCh <- kube.HelmReleaseUpdateEvent{Key: key, Snapshot: nil, Exists: false}
 }
 
 func (f *fakeWorkloadSource) HealthSnapshot(now time.Time) kube.HealthSnapshot {

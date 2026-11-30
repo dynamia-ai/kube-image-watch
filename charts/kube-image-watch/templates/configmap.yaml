@@ -24,6 +24,11 @@ data:
       staleThreshold: {{ .Values.config.tracker.staleThreshold }}
       notifyOnStartup: {{ .Values.config.tracker.notifyOnStartup }}
       notifyWorkloadLifecycle: {{ .Values.config.tracker.notifyWorkloadLifecycle }}
+      {{- if hasKey .Values.config.tracker "notifyHelmLifecycle" }}
+      notifyHelmLifecycle: {{ .Values.config.tracker.notifyHelmLifecycle }}
+      {{- else }}
+      notifyHelmLifecycle: true
+      {{- end }}
       timezone: {{ .Values.config.tracker.timezone | quote }}
 
     state:
@@ -65,4 +70,11 @@ data:
       {{- toYaml .Values.config.targets | nindent 6 }}
     {{- else }}
     targets: []
+    {{- end }}
+
+    {{- if .Values.config.helmTargets }}
+    helmTargets:
+      {{- toYaml .Values.config.helmTargets | nindent 6 }}
+    {{- else }}
+    helmTargets: []
     {{- end }}

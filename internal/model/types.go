@@ -165,15 +165,16 @@ type NotifierHealth struct {
 
 // ClusterSnapshot is the top-level read-only snapshot served by CLI and HTTP endpoints.
 type ClusterSnapshot struct {
-	ClusterName       string             `json:"clusterName"`
-	SyncStatus        SyncStatus         `json:"syncStatus"`
-	APIReachable      bool               `json:"apiReachable"`
-	LastAPIProbeAt    time.Time          `json:"lastAPIProbeAt,omitzero"`
-	LastAPIProbeError string             `json:"lastAPIProbeError,omitempty"`
-	UnhealthyStreams  []StreamHealth     `json:"unhealthyStreams,omitempty"`
-	GeneratedAt       time.Time          `json:"generatedAt"`
-	NotifierHealth    NotifierHealth     `json:"notifierHealth"`
-	Workloads         []WorkloadSnapshot `json:"workloads"`
+	ClusterName       string                `json:"clusterName"`
+	SyncStatus        SyncStatus            `json:"syncStatus"`
+	APIReachable      bool                  `json:"apiReachable"`
+	LastAPIProbeAt    time.Time             `json:"lastAPIProbeAt,omitzero"`
+	LastAPIProbeError string                `json:"lastAPIProbeError,omitempty"`
+	UnhealthyStreams  []StreamHealth        `json:"unhealthyStreams,omitempty"`
+	GeneratedAt       time.Time             `json:"generatedAt"`
+	NotifierHealth    NotifierHealth        `json:"notifierHealth"`
+	Workloads         []WorkloadSnapshot    `json:"workloads"`
+	HelmReleases      []HelmReleaseSnapshot `json:"helmReleases,omitempty"`
 }
 
 // ClusterIdentity prevents accidentally loading a state file across different clusters.
@@ -206,16 +207,96 @@ type WorkloadBaseline struct {
 	Containers  []ContainerBaseline `json:"containers"`
 }
 
-// PersistedState is the v1 JSON state file payload.
-type PersistedState struct {
-	SchemaVersion      int                `json:"schemaVersion"`
-	Cluster            ClusterIdentity    `json:"cluster"`
-	TargetsFingerprint string             `json:"targetsFingerprint"`
-	UpdatedAt          time.Time          `json:"updatedAt"`
-	Workloads          []WorkloadBaseline `json:"workloads"`
+// Standard Helm release status strings.
+const (
+	HelmStatusDeployed        = "deployed"
+	HelmStatusFailed          = "failed"
+	HelmStatusSuperseded      = "superseded"
+	HelmStatusUninstalling    = "uninstalling"
+	HelmStatusPendingInstall  = "pending-install"
+	HelmStatusPendingUpgrade  = "pending-upgrade"
+	HelmStatusPendingRollback = "pending-rollback"
+)
+
+// HelmReleaseKey uniquely identifies a Helm release within a namespace.
+type HelmReleaseKey struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
 }
 
-// ChangeKind classifies container or workload lifecycle transitions.
+// String returns namespace/name.
+func (k HelmReleaseKey) String() string {
+	return fmt.Sprintf("%s/%s", k.Namespace, k.Name)
+}
+
+// Compare defines deterministic ordering by Namespace, Name.
+func (k HelmReleaseKey) Compare(other HelmReleaseKey) int {
+	if c := cmp.Compare(k.Namespace, other.Namespace); c != 0 {
+		return c
+	}
+	return cmp.Compare(k.Name, other.Name)
+}
+
+// HelmReleaseSnapshot captures both the latest settled revision (including failed attempts)
+// and the currently active deployed revision of a Helm release.
+type HelmReleaseSnapshot struct {
+	Key         HelmReleaseKey `json:"key"`
+	DisplayName string         `json:"displayName,omitempty"`
+	// Latest settled (non-transient) revision reflecting the most recent deployment or failed attempt.
+	LatestRevision     int       `json:"latestRevision"`
+	LatestStatus       string    `json:"latestStatus"`
+	LatestChartName    string    `json:"latestChartName"`
+	LatestChartVersion string    `json:"latestChartVersion"`
+	LatestAppVersion   string    `json:"latestAppVersion,omitempty"`
+	LatestDescription  string    `json:"latestDescription,omitempty"`
+	LatestUpdatedAt    time.Time `json:"latestUpdatedAt,omitempty,omitzero"`
+	// Most recent successfully deployed revision, clarifying what remains active when LatestStatus is failed.
+	DeployedRevision     int       `json:"deployedRevision,omitempty"`
+	DeployedChartName    string    `json:"deployedChartName,omitempty"`
+	DeployedChartVersion string    `json:"deployedChartVersion,omitempty"`
+	DeployedAppVersion   string    `json:"deployedAppVersion,omitempty"`
+	DeployedUpdatedAt    time.Time `json:"deployedUpdatedAt,omitempty,omitzero"`
+	// In-progress transient operation (pending-install / pending-upgrade / pending-rollback / uninstalling), visible in snapshots without triggering notifications.
+	PendingRevision int       `json:"pendingRevision,omitempty"`
+	PendingStatus   string    `json:"pendingStatus,omitempty"`
+	ObservedAt      time.Time `json:"observedAt"`
+}
+
+// Label returns DisplayName if configured, otherwise Namespace/Name.
+func (h HelmReleaseSnapshot) Label() string {
+	if h.DisplayName != "" {
+		return fmt.Sprintf("%s (%s)", h.DisplayName, h.Key.String())
+	}
+	return h.Key.String()
+}
+
+// HelmReleaseBaseline stores the persisted notification baseline of a tracked Helm release.
+type HelmReleaseBaseline struct {
+	Key                  HelmReleaseKey `json:"key"`
+	DisplayName          string         `json:"displayName,omitempty"`
+	LatestRevision       int            `json:"latestRevision"`
+	LatestStatus         string         `json:"latestStatus"`
+	LatestChartName      string         `json:"latestChartName"`
+	LatestChartVersion   string         `json:"latestChartVersion"`
+	LatestAppVersion     string         `json:"latestAppVersion,omitempty"`
+	DeployedRevision     int            `json:"deployedRevision,omitempty"`
+	DeployedChartName    string         `json:"deployedChartName,omitempty"`
+	DeployedChartVersion string         `json:"deployedChartVersion,omitempty"`
+	DeployedAppVersion   string         `json:"deployedAppVersion,omitempty"`
+	LastFailedRevision   int            `json:"lastFailedRevision,omitempty"`
+}
+
+// PersistedState is the v1 JSON state file payload.
+type PersistedState struct {
+	SchemaVersion      int                   `json:"schemaVersion"`
+	Cluster            ClusterIdentity       `json:"cluster"`
+	TargetsFingerprint string                `json:"targetsFingerprint"`
+	UpdatedAt          time.Time             `json:"updatedAt"`
+	Workloads          []WorkloadBaseline    `json:"workloads"`
+	HelmReleases       []HelmReleaseBaseline `json:"helmReleases,omitempty"`
+}
+
+// ChangeKind classifies container, workload, or Helm release lifecycle transitions.
 type ChangeKind string
 
 const (
@@ -225,7 +306,27 @@ const (
 	ChangeDigestUpdated    ChangeKind = "DigestUpdated"
 	ChangeContainerAdded   ChangeKind = "ContainerAdded"
 	ChangeContainerRemoved ChangeKind = "ContainerRemoved"
+
+	ChangeHelmReleaseAdded    ChangeKind = "HelmReleaseAdded"
+	ChangeHelmReleaseRemoved  ChangeKind = "HelmReleaseRemoved"
+	ChangeHelmChartUpdated    ChangeKind = "HelmChartUpdated"
+	ChangeHelmRevisionUpdated ChangeKind = "HelmRevisionUpdated"
+	ChangeHelmReleaseFailed   ChangeKind = "HelmReleaseFailed"
 )
+
+// IsHelm reports whether k represents a Helm release transition.
+func (k ChangeKind) IsHelm() bool {
+	switch k {
+	case ChangeHelmReleaseAdded,
+		ChangeHelmReleaseRemoved,
+		ChangeHelmChartUpdated,
+		ChangeHelmRevisionUpdated,
+		ChangeHelmReleaseFailed:
+		return true
+	default:
+		return false
+	}
+}
 
 // WorkloadSummary carries workload-level context needed to render a change item.
 type WorkloadSummary struct {
@@ -244,9 +345,31 @@ type WorkloadSummary struct {
 	UpdatedReadyReplicas  int32               `json:"updatedReadyReplicas"`
 }
 
-// ChangeItem is the atomic pagination unit (one container change or one workload lifecycle entry).
+// HelmChangeSummary carries Helm release context needed to render a Helm ChangeItem and advance its baseline.
+type HelmChangeSummary struct {
+	Key                  HelmReleaseKey `json:"key"`
+	DisplayName          string         `json:"displayName,omitempty"`
+	OldRevision          int            `json:"oldRevision,omitempty"`
+	OldStatus            string         `json:"oldStatus,omitempty"`
+	OldChartName         string         `json:"oldChartName,omitempty"`
+	OldChartVersion      string         `json:"oldChartVersion,omitempty"`
+	OldAppVersion        string         `json:"oldAppVersion,omitempty"`
+	NewRevision          int            `json:"newRevision,omitempty"`
+	NewStatus            string         `json:"newStatus,omitempty"`
+	NewChartName         string         `json:"newChartName,omitempty"`
+	NewChartVersion      string         `json:"newChartVersion,omitempty"`
+	NewAppVersion        string         `json:"newAppVersion,omitempty"`
+	Description          string         `json:"description,omitempty"`
+	DeployedRevision     int            `json:"deployedRevision,omitempty"`
+	DeployedChartName    string         `json:"deployedChartName,omitempty"`
+	DeployedChartVersion string         `json:"deployedChartVersion,omitempty"`
+	DeployedAppVersion   string         `json:"deployedAppVersion,omitempty"`
+}
+
+// ChangeItem is the atomic pagination unit (one container change, workload lifecycle entry, or Helm release change).
 type ChangeItem struct {
 	Workload                 WorkloadSummary         `json:"workload"`
+	Helm                     *HelmChangeSummary      `json:"helm,omitempty"`
 	Kind                     ChangeKind              `json:"kind"`
 	ContainerName            string                  `json:"containerName,omitempty"`
 	IsInit                   bool                    `json:"isInit,omitempty"`
@@ -266,17 +389,34 @@ type ChangeItem struct {
 	IsCompleteObservation    bool                    `json:"isCompleteObservation,omitempty"`
 }
 
+// HelmCommitTarget captures the exact Helm release baseline advancement for a single ChangePage CommitEntry.
+type HelmCommitTarget struct {
+	Key                  HelmReleaseKey `json:"key"`
+	DisplayName          string         `json:"displayName,omitempty"`
+	LatestRevision       int            `json:"latestRevision,omitempty"`
+	LatestStatus         string         `json:"latestStatus,omitempty"`
+	LatestChartName      string         `json:"latestChartName,omitempty"`
+	LatestChartVersion   string         `json:"latestChartVersion,omitempty"`
+	LatestAppVersion     string         `json:"latestAppVersion,omitempty"`
+	DeployedRevision     int            `json:"deployedRevision,omitempty"`
+	DeployedChartName    string         `json:"deployedChartName,omitempty"`
+	DeployedChartVersion string         `json:"deployedChartVersion,omitempty"`
+	DeployedAppVersion   string         `json:"deployedAppVersion,omitempty"`
+	LastFailedRevision   int            `json:"lastFailedRevision,omitempty"`
+}
+
 // CommitEntry describes the exact baseline advancement for one ChangeItem upon successful page delivery.
 type CommitEntry struct {
-	Workload              WorkloadKey  `json:"workload"`
-	DisplayName           string       `json:"displayName,omitempty"`
-	WorkloadUID           string       `json:"workloadUID,omitempty"`
-	Kind                  ChangeKind   `json:"kind"`
-	HasContainer          bool         `json:"hasContainer,omitempty"`
-	Container             ContainerKey `json:"container,omitempty"`
-	SpecImage             string       `json:"specImage,omitempty"`
-	TargetDigests         []string     `json:"targetDigests,omitempty"`
-	IsCompleteObservation bool         `json:"isCompleteObservation,omitempty"`
+	Workload              WorkloadKey       `json:"workload"`
+	Helm                  *HelmCommitTarget `json:"helm,omitempty"`
+	DisplayName           string            `json:"displayName,omitempty"`
+	WorkloadUID           string            `json:"workloadUID,omitempty"`
+	Kind                  ChangeKind        `json:"kind"`
+	HasContainer          bool              `json:"hasContainer,omitempty"`
+	Container             ContainerKey      `json:"container,omitempty"`
+	SpecImage             string            `json:"specImage,omitempty"`
+	TargetDigests         []string          `json:"targetDigests,omitempty"`
+	IsCompleteObservation bool              `json:"isCompleteObservation,omitempty"`
 }
 
 // CommitPlan scopes baseline advancement strictly to the items rendered on one ChangePage.
@@ -372,6 +512,20 @@ func SortWorkloadBaselines(items []WorkloadBaseline) {
 func SortContainerBaselines(items []ContainerBaseline) {
 	slices.SortFunc(items, func(a, b ContainerBaseline) int {
 		return a.Key().Compare(b.Key())
+	})
+}
+
+// SortHelmReleases sorts HelmReleaseSnapshot slice deterministically by (Namespace, Name).
+func SortHelmReleases(items []HelmReleaseSnapshot) {
+	slices.SortFunc(items, func(a, b HelmReleaseSnapshot) int {
+		return a.Key.Compare(b.Key)
+	})
+}
+
+// SortHelmReleaseBaselines sorts HelmReleaseBaseline slice deterministically by (Namespace, Name).
+func SortHelmReleaseBaselines(items []HelmReleaseBaseline) {
+	slices.SortFunc(items, func(a, b HelmReleaseBaseline) int {
+		return a.Key.Compare(b.Key)
 	})
 }
 

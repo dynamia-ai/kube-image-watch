@@ -88,6 +88,32 @@ func ClassifyError(err error) DeliveryResultKind {
 func BuildCommitPlan(items []model.ChangeItem) model.CommitPlan {
 	entries := make([]model.CommitEntry, 0, len(items))
 	for _, item := range items {
+		if item.Kind.IsHelm() && item.Helm != nil {
+			h := item.Helm
+			hc := &model.HelmCommitTarget{
+				Key:                  h.Key,
+				DisplayName:          h.DisplayName,
+				LatestRevision:       h.NewRevision,
+				LatestStatus:         h.NewStatus,
+				LatestChartName:      h.NewChartName,
+				LatestChartVersion:   h.NewChartVersion,
+				LatestAppVersion:     h.NewAppVersion,
+				DeployedRevision:     h.DeployedRevision,
+				DeployedChartName:    h.DeployedChartName,
+				DeployedChartVersion: h.DeployedChartVersion,
+				DeployedAppVersion:   h.DeployedAppVersion,
+			}
+			if item.Kind == model.ChangeHelmReleaseFailed || h.NewStatus == "failed" {
+				hc.LastFailedRevision = h.NewRevision
+			}
+			entries = append(entries, model.CommitEntry{
+				Kind:        item.Kind,
+				DisplayName: h.DisplayName,
+				Helm:        hc,
+			})
+			continue
+		}
+
 		entry := model.CommitEntry{
 			Workload:              item.Workload.Key,
 			DisplayName:           item.Workload.DisplayName,

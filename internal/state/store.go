@@ -128,6 +128,7 @@ func (fs *FileStore) Save(_ context.Context, st model.PersistedState) error {
 	for i := range st.Workloads {
 		model.SortContainerBaselines(st.Workloads[i].Containers)
 	}
+	model.SortHelmReleaseBaselines(st.HelmReleases)
 
 	payload, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {

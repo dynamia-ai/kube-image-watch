@@ -2,6 +2,10 @@
 {{- $nsRaw := include "kube-image-watch.targetNamespaces" . -}}
 {{- if $nsRaw -}}
 {{- $namespaces := splitList "\n" $nsRaw -}}
+{{- $workloadNsRaw := include "kube-image-watch.workloadNamespaces" . -}}
+{{- $workloadNamespaces := ternary (splitList "\n" $workloadNsRaw) (list) (ne $workloadNsRaw "") -}}
+{{- $helmNsRaw := include "kube-image-watch.helmNamespaces" . -}}
+{{- $helmNamespaces := ternary (splitList "\n" $helmNsRaw) (list) (ne $helmNsRaw "") -}}
 {{- $fullName := include "kube-image-watch.fullname" . -}}
 {{- $saName := include "kube-image-watch.serviceAccountName" . -}}
 {{- $releaseNs := .Release.Namespace -}}
@@ -18,12 +22,19 @@ metadata:
   labels:
     {{- $labels | nindent 4 }}
 rules:
+  {{- if has $ns $workloadNamespaces }}
   - apiGroups: ["apps"]
     resources: ["deployments", "daemonsets", "statefulsets", "replicasets", "controllerrevisions"]
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch"]
+  {{- end }}
+  {{- if has $ns $helmNamespaces }}
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

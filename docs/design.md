@@ -6,12 +6,12 @@
 
 `kube-image-watch` 是一个轻量、只读的 Go 服务，目标如下：
 
-- 监听指定集群中配置的目标 Workload（`Deployment`、`DaemonSet`、`StatefulSet`）及其指定容器的镜像变更。
-- 同时支持集群外（指定 `kubeconfig` 与 `context`，例如 `gpu-staging`）和集群内（`InCluster` ServiceAccount）两种运行模式。
-- 快照同时表达 **Workload 期望声明的镜像** 与 **所属活跃 Pod 的实际运行分布**（含旧版本与分区更新中的副本），避免在发布未完成或新镜像拉取失败时误导测试人员。
-- 变更检测同时识别 **Workload Spec 镜像引用变更** 与 **同 Tag（如 `:latest`、`-dev`）目标 revision 运行态摘要（`imageID` digest）变更**，同时抑制扩缩容、非镜像配置变更、同摘要 Pod 重启和滚动更新噪声。
-- 同一去抖窗口内观测到的多项净变更合并发送，通过飞书自定义机器人发送 Card JSON 2.0 卡片（支持 HMAC-SHA256 加签、20 KB 载荷上限控制与按容器分页）。
-- 提供当前监控服务镜像版本总览能力（CLI `snapshot`、只读 HTTP 接口、可选启动或每日定时总览）。
+- 监听指定集群中配置的目标 Workload（`Deployment`、`DaemonSet`、`StatefulSet`）及其指定容器的镜像变更，并支持可选监听指定命名空间的 Helm Release（Chart 版本与 Revision）变更。
+- 同时支持集群外（指定 `kubeconfig` 与 `context`，例如 `gpu-staging`）和集群内（`InCluster` ServiceAccount）两种运行模式；允许单独监控镜像、单独监控 Helm Release 或同时监控两者。
+- 快照同时表达 **Workload 期望声明的镜像** 与 **所属活跃 Pod 的实际运行分布**（含旧版本与分区更新中的副本），以及 **Helm Release 最新收敛版本与当前生效 `deployed` 版本**，避免在发布未完成、镜像拉取失败或 `helm upgrade` 失败时误导测试人员。
+- 变更检测同时识别 **Workload Spec 镜像引用变更**、**同 Tag（如 `:latest`、`-dev`）目标 revision 运行态摘要（`imageID` digest）变更** 与 **Helm Release Chart / Revision / Failed 状态变更**，同时抑制扩缩容、非镜像配置变更、同摘要 Pod 重启、Helm `pending-*` 暂态和历史 revision 自动清理噪声。
+- 同一去抖窗口内观测到的多项净变更（例如一次 `helm upgrade` 同时更新 Chart 版本与容器镜像）自动合并为同一批次发送，通过飞书自定义机器人发送 Card JSON 2.0 卡片（支持 HMAC-SHA256 加签、20 KB 载荷上限控制与按变更项分页）。
+- 提供当前监控服务镜像与 Helm Release 版本总览能力（CLI `snapshot`、只读 HTTP 接口、可选启动或每日定时总览）。
 
 ### 非目标与边界
 
@@ -245,7 +245,7 @@ const (
 
 type StreamHealth struct {
     Namespace    string    `json:"namespace"`
-    Resource     string    `json:"resource"` // deployments | daemonsets | statefulsets | replicasets | controllerrevisions | pods
+    Resource     string    `json:"resource"` // deployments | daemonsets | statefulsets | replicasets | controllerrevisions | pods | secrets
     Healthy      bool      `json:"healthy"`
     FailingSince time.Time `json:"failingSince,omitempty"`
     LastError    string    `json:"lastError,omitempty"`
@@ -259,16 +259,42 @@ type NotifierHealth struct {
     StateSaveError string    `json:"stateSaveError,omitempty"` // 磁盘落盘异常时可见告警
 }
 
+type HelmReleaseKey struct {
+    Namespace string `json:"namespace"`
+    Name      string `json:"name"`
+}
+
+type HelmReleaseSnapshot struct {
+    Key                  HelmReleaseKey `json:"key"`
+    DisplayName          string         `json:"displayName,omitempty"`
+    LatestRevision       int            `json:"latestRevision"`
+    LatestStatus         string         `json:"latestStatus"`
+    LatestChartName      string         `json:"latestChartName"`
+    LatestChartVersion   string         `json:"latestChartVersion"`
+    LatestAppVersion     string         `json:"latestAppVersion,omitempty"`
+    LatestDescription    string         `json:"latestDescription,omitempty"`
+    LatestUpdatedAt      time.Time      `json:"latestUpdatedAt,omitempty,omitzero"`
+    DeployedRevision     int            `json:"deployedRevision,omitempty"`
+    DeployedChartName    string         `json:"deployedChartName,omitempty"`
+    DeployedChartVersion string         `json:"deployedChartVersion,omitempty"`
+    DeployedAppVersion   string         `json:"deployedAppVersion,omitempty"`
+    DeployedUpdatedAt    time.Time      `json:"deployedUpdatedAt,omitempty,omitzero"`
+    PendingRevision      int            `json:"pendingRevision,omitempty"`
+    PendingStatus        string         `json:"pendingStatus,omitempty"`
+    ObservedAt           time.Time      `json:"observedAt"`
+}
+
 type ClusterSnapshot struct {
-    ClusterName       string             `json:"clusterName"`
-    SyncStatus        SyncStatus         `json:"syncStatus"`
-    APIReachable      bool               `json:"apiReachable"`
-    LastAPIProbeAt    time.Time          `json:"lastAPIProbeAt"`
-    LastAPIProbeError string             `json:"lastAPIProbeError,omitempty"`
-    UnhealthyStreams  []StreamHealth     `json:"unhealthyStreams,omitempty"` // 仅列出当前异常的必需资源流
-    GeneratedAt       time.Time          `json:"generatedAt"`
-    NotifierHealth    NotifierHealth     `json:"notifierHealth"`
-    Workloads         []WorkloadSnapshot `json:"workloads"`                  // 按 (Namespace, Kind, Name) 稳定排序
+    ClusterName       string                `json:"clusterName"`
+    SyncStatus        SyncStatus            `json:"syncStatus"`
+    APIReachable      bool                  `json:"apiReachable"`
+    LastAPIProbeAt    time.Time             `json:"lastAPIProbeAt"`
+    LastAPIProbeError string                `json:"lastAPIProbeError,omitempty"`
+    UnhealthyStreams  []StreamHealth        `json:"unhealthyStreams,omitempty"` // 仅列出当前异常的必需资源流
+    GeneratedAt       time.Time             `json:"generatedAt"`
+    NotifierHealth    NotifierHealth        `json:"notifierHealth"`
+    Workloads         []WorkloadSnapshot    `json:"workloads"`                  // 按 (Namespace, Kind, Name) 稳定排序
+    HelmReleases      []HelmReleaseSnapshot `json:"helmReleases,omitempty"`     // 按 (Namespace, Name) 稳定排序
 }
 ```
 
@@ -300,11 +326,12 @@ type WorkloadBaseline struct {
 }
 
 type PersistedState struct {
-    SchemaVersion      int                `json:"schemaVersion"`
-    Cluster            ClusterIdentity    `json:"cluster"`
-    TargetsFingerprint string             `json:"targetsFingerprint"` // 规范化 targets 配置的 SHA-256，用于识别规则变更
-    UpdatedAt          time.Time          `json:"updatedAt"`
-    Workloads          []WorkloadBaseline `json:"workloads"`          // 按 (Namespace, Kind, Name) 稳定排序
+    SchemaVersion      int                   `json:"schemaVersion"`
+    Cluster            ClusterIdentity       `json:"cluster"`
+    TargetsFingerprint string                `json:"targetsFingerprint"` // 规范化 targets 与 helmTargets 配置的 SHA-256，用于识别规则变更
+    UpdatedAt          time.Time             `json:"updatedAt"`
+    Workloads          []WorkloadBaseline    `json:"workloads"`               // 按 (Namespace, Kind, Name) 稳定排序
+    HelmReleases       []HelmReleaseBaseline `json:"helmReleases,omitempty"`  // 按 (Namespace, Name) 稳定排序
 }
 ```
 
@@ -322,6 +349,26 @@ type PersistedState struct {
 - `containers` / `excludeContainers`（可选）：容器白名单/黑名单。
 - `includeInitContainers`（可选，默认 `false`）：是否纳入 `initContainers`。普通 init 容器（`RestartPolicy != Always`）完成后计入 `CompletedPods`（“已执行”），不计入 `Running/Ready`；原生 sidecar init 容器（`RestartPolicy == Always`）按常驻容器统计 `Running/Ready`。
 - `displayName`（可选）：友好展示名；仅允许在 `len(names) == 1` 时配置。
+
+### Helm Release 匹配规则、Secret 安全解码与双层状态机
+
+配置 `helmTargets`（默认空切片 `[]`）后，服务在目标命名空间额外追踪 Helm v3/v4 Release 生命周期与版本演进，同样遵循 **First-Match-Wins**：
+
+- **规则字段（`HelmTargetRule`）**：
+  - `namespace`（必填）：精确命名空间名。`targets` 与 `helmTargets` 至少配置其一。
+  - `releases` / `excludeReleases`（可选）：Release 白名单与排除列表；`releases` 为空表示匹配该命名空间下全部 Helm Release。
+  - `displayName`（可选）：仅允许在 `len(releases) == 1` 时配置。
+  - `notifyOn`（可选，默认 `chart`）：`chart` 仅在生效 `Chart` 名或版本变化时触发 `HelmChartUpdated`；`revision` 在同 Chart 修改 `values` 产生新 `deployed` revision 时额外触发 `HelmRevisionUpdated`。
+  - `notifyFailed`（可选，默认 `true`）：当最新终态 revision 状态为 `failed` 且编号大于已确认失败 revision 时触发橙色警示 `HelmReleaseFailed`。
+- **最小缓存与最小泄露边界**：
+  - 若 `helmTargets` 为空，**不启动任何 `Secret` Informer**，也不注册 `secrets` 流健康检查。
+  - 仅为出现在 `helmTargets` 中的命名空间启动 `Secret` Informer，在 `ListOptions` 中强制注入 `LabelSelector: "owner=helm"`，并在 Informer `SetTransform` 阶段剔除无关字段（非 `helm.sh/release.v1` 对象清空全部 `Data`）。
+  - 解码 `secret.Data["release"]` 时执行内层标准 Base64 解码，若前 2 字节命中 gzip 魔数 `0x1f 0x8b` 则通过 `gzip.NewReader` 配合 `io.LimitReader`（上限 `16 MiB` 防御 gzip 炸弹）解压；**严格只反序列化最小元数据结构体**（`name`、`namespace`、`version`、`chart.metadata.{name, version, appVersion}`、`info.{status, description, last_deployed}`），**绝不解析、存储或打印 `config`（values）与 `manifest`**。`info.description` 经 `format.SanitizeAndTruncate` 脱敏并截断至最多 240 字符。
+  - 每个 `helmTargets` 命名空间同步将 `(namespace, "secrets")` 注册至 `HealthMonitor`；缺少 `secrets` 只读权限时 `/readyz` 降级为 `503` 并在 `unhealthyStreams` 明确列出异常流。
+- **暂态抑制与双层快照**：
+  - 同一 Release 的多个历史 Secret 按 `version` 降序排列。`pending-install`、`pending-upgrade`、`pending-rollback`、`uninstalling` 仅写入 `PendingRevision` / `PendingStatus` 供快照展示，**不推进 `LatestRevision` 触发通知**，直至落定为 `deployed` 或 `failed`。
+  - `LatestRevision` 取最高编号终态 revision（优先非 `superseded` 终态，仅含 `superseded` 时兜底取最高 `superseded`）；`DeployedRevision` 取最高编号 `status == "deployed"` revision。当最新升级尝试 `failed` 时，飞书卡片与 CLI/HTTP 快照会同时标出失败尝试版本与当前集群实际仍在生效的 `DeployedRevision`；Helm `--history-max` 清理旧 `superseded` Secret 不会改变两者，保持零误报。
+  - 5 类变更（`HelmReleaseAdded`、`HelmReleaseRemoved`、`HelmChartUpdated`、`HelmRevisionUpdated`、`HelmReleaseFailed`）统一纳入 `ChangeBatch`、`ChangePage` 与按页 `CommitPlan` 机制，同一去抖窗口内 `helm upgrade` 引起的 Chart 变更与 Workload 镜像变更自动合并入同一批次卡片。
 
 ### 跨资源属主归属与目标 Revision 判定
 
@@ -519,6 +566,7 @@ tracker:
   staleThreshold: 90s                  # API 不可达或任一必需资源流持续失败超过该时长，快照标为 stale，默认 90s
   notifyOnStartup: false               # 启动完成后是否发送当前版本总览卡片，默认 false
   notifyWorkloadLifecycle: true        # 目标规则下新增/删除 Workload 是否通知，默认 true
+  notifyHelmLifecycle: true            # 目标规则下新增/卸载 Helm Release 是否通知，默认 true
   timezone: Asia/Shanghai              # 卡片时间展示时区，默认 Asia/Shanghai
 
 state:
@@ -564,12 +612,19 @@ targets:
   - namespace: app-system
     kinds: [Deployment, StatefulSet]
     names: [model-api, web-ui, postgresql]
+
+helmTargets:
+  - namespace: ml-system
+    releases: [gpu-stack]
+    displayName: GPU Stack
+    notifyOn: chart
+    notifyFailed: true
 ```
 
 ### 分模式配置校验（Fail-Fast）
 
 - **通用校验（所有子命令）**：
-  - `cluster.name` 非空；`targets` 至少 1 条且每条 `namespace` 非空；`kinds` 仅允许 `Deployment`/`DaemonSet`/`StatefulSet`；`labelSelector` 语法合法；`displayName` 仅允许 `len(names) == 1`。
+  - `cluster.name` 非空；`targets` 与 `helmTargets` 至少配置其一，且每条规则 `namespace` 非空；`targets[].kinds` 仅允许 `Deployment`/`DaemonSet`/`StatefulSet`；`labelSelector` 语法合法；`targets[].displayName` 仅允许 `len(names) == 1`；`helmTargets[].notifyOn` 仅允许 `""`/`"chart"`/`"revision"`；`helmTargets[].displayName` 仅允许 `len(releases) == 1`。
   - `debounceWindow >= 0`；当 `debounceWindow > 0` 时 `maxWait >= debounceWindow`；`apiProbeInterval > 0` 且 `staleThreshold >= apiProbeInterval`。
   - `rateLimitPerSecond > 0`、`rateLimitPerMinute > 0`、`maxChangePagesPerFlush > 0`、`maxSummaryPages > 0`。
   - `timezone` 合法；`summary.dailyAt` 非空时匹配 `HH:MM`。
@@ -632,8 +687,8 @@ targets:
 2. **集群内运行（Helm Chart / Kubernetes Deployment）**：
    - 推荐使用 `charts/kube-image-watch` Helm Chart（或静态清单 `deploy/k8s/manifests.yaml`），显式将 `server.listenAddr` 设为 `":8080"` 供 kubelet 探针访问，默认不创建对外 Service/Ingress。
    - 按监控命名空间自动渲染最小只读 `Role` + `RoleBinding`（禁止创建 `ClusterRole`）：
-     - `apiGroups: ["apps"]`, `resources: ["deployments", "daemonsets", "statefulsets", "replicasets", "controllerrevisions"]`, `verbs: ["get", "list", "watch"]`
-     - `apiGroups: [""]`, `resources: ["pods"]`, `verbs: ["get", "list", "watch"]`
+     - 出现在 `targets`（或 `rbac.additionalNamespaces`）中的命名空间：`apiGroups: ["apps"]`, `resources: ["deployments", "daemonsets", "statefulsets", "replicasets", "controllerrevisions"]`, `verbs: ["get", "list", "watch"]` 与 `apiGroups: [""]`, `resources: ["pods"]`, `verbs: ["get", "list", "watch"]`
+     - 出现在 `helmTargets` 中的命名空间：补充 `apiGroups: [""]`, `resources: ["secrets"]`, `verbs: ["get", "list", "watch"]`（未启用 `helmTargets` 的命名空间绝不授予 `secrets` 权限；仅出现在 `helmTargets` 中的命名空间仅授予只读 `secrets` 权限）
    - 若启用 `persistence.enabled: true`（`state.file` 挂载 PVC），自动配置 `replicas: 1` 与 `strategy.type: Recreate`。
 
 ### 健康检查与逐流快照新鲜度

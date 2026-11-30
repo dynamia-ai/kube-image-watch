@@ -25,6 +25,7 @@ const (
 	ResourceReplicaSets         = "replicasets"
 	ResourceControllerRevisions = "controllerrevisions"
 	ResourcePods                = "pods"
+	ResourceSecrets             = "secrets"
 )
 
 const streamWarnLogThrottle = 30 * time.Second
@@ -110,6 +111,13 @@ func (hm *HealthMonitor) WithLogger(logger *slog.Logger) *HealthMonitor {
 	defer hm.mu.Unlock()
 	hm.logger = logger
 	return hm
+}
+
+// RegisterStream registers an additional required (namespace, resource) watch stream prior to initial sync.
+func (hm *HealthMonitor) RegisterStream(namespace, resource string) {
+	hm.mu.Lock()
+	defer hm.mu.Unlock()
+	_ = hm.ensureStreamLocked(namespace, resource)
 }
 
 // MarkInitialSynced marks that initial WaitForCacheSync has succeeded for all required informers.

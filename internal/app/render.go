@@ -3,6 +3,7 @@ package app
 import (
 	"fmt"
 	"io"
+	"strings"
 	"text/tabwriter"
 	"time"
 
@@ -44,15 +45,35 @@ func FormatSnapshotTable(out io.Writer, snap model.ClusterSnapshot, timezone str
 		return err
 	}
 
-	if len(snap.Workloads) == 0 {
-		_, err := fmt.Fprintln(out, "No matching workloads found.")
+	if len(snap.Workloads) == 0 && len(snap.HelmReleases) == 0 {
+		_, err := fmt.Fprintln(out, "No matching workloads or Helm releases found.")
 		return err
 	}
 
+	if len(snap.Workloads) > 0 {
+		if err := formatWorkloadsTable(out, snap.Workloads); err != nil {
+			return err
+		}
+	}
+
+	if len(snap.HelmReleases) > 0 {
+		if len(snap.Workloads) > 0 {
+			if _, err := fmt.Fprintln(out); err != nil {
+				return err
+			}
+		}
+		if err := formatHelmReleasesTable(out, snap.HelmReleases, loc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func formatWorkloadsTable(out io.Writer, workloads []model.WorkloadSnapshot) error {
 	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
 	_, _ = fmt.Fprintln(tw, "WORKLOAD\tREPLICAS (TGT/ALL)\tTARGET REV\tCONTAINER\tSPEC IMAGE\tRUNTIME DISTRIBUTION")
 
-	for _, w := range snap.Workloads {
+	for _, w := range workloads {
 		workloadLabel := w.Key.String()
 		if w.DisplayName != "" {
 			workloadLabel = fmt.Sprintf("%s (%s)", w.Key.String(), w.DisplayName)
@@ -105,5 +126,77 @@ func FormatSnapshotTable(out io.Writer, snap model.ClusterSnapshot, timezone str
 		}
 	}
 
+	return tw.Flush()
+}
+
+func formatHelmReleasesTable(out io.Writer, releases []model.HelmReleaseSnapshot, loc *time.Location) error {
+	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "HELM RELEASE\tSTATUS\tREVISION\tCHART\tAPP VERSION\tUPDATED\tACTIVE DEPLOYED / DESCRIPTION")
+
+	for _, hr := range releases {
+		relLabel := hr.Key.String()
+		if hr.DisplayName != "" {
+			relLabel = fmt.Sprintf("%s (%s)", hr.Key.String(), hr.DisplayName)
+		}
+
+		statusCol := hr.LatestStatus
+		revCol := fmt.Sprintf("%d", hr.LatestRevision)
+		if hr.LatestRevision == 0 && hr.PendingRevision > 0 {
+			statusCol = hr.PendingStatus
+			revCol = fmt.Sprintf("%d (pending)", hr.PendingRevision)
+		}
+
+		chartCol := "-"
+		if hr.LatestChartName != "" && hr.LatestChartVersion != "" {
+			chartCol = hr.LatestChartName + "-" + hr.LatestChartVersion
+		} else if hr.LatestChartName != "" {
+			chartCol = hr.LatestChartName
+		}
+
+		appVerCol := hr.LatestAppVersion
+		if appVerCol == "" {
+			appVerCol = "-"
+		}
+
+		updatedCol := "-"
+		if !hr.LatestUpdatedAt.IsZero() {
+			updatedCol = hr.LatestUpdatedAt.In(loc).Format("2006-01-02 15:04:05 MST")
+		}
+
+		var notes []string
+		if hr.LatestStatus == "failed" {
+			if hr.DeployedRevision > 0 {
+				depChart := hr.DeployedChartName
+				if hr.DeployedChartVersion != "" {
+					depChart += "-" + hr.DeployedChartVersion
+				}
+				notes = append(notes, fmt.Sprintf("active=rev %d (%s)", hr.DeployedRevision, depChart))
+			} else {
+				notes = append(notes, "active=none")
+			}
+		}
+		if hr.PendingRevision > 0 && hr.LatestRevision > 0 {
+			notes = append(notes, fmt.Sprintf("pending=rev %d (%s)", hr.PendingRevision, hr.PendingStatus))
+		}
+		if hr.LatestDescription != "" {
+			notes = append(notes, hr.LatestDescription)
+		}
+		noteCol := "-"
+		if len(notes) > 0 {
+			noteCol = strings.Join(notes, " | ")
+		}
+
+		_, _ = fmt.Fprintf(
+			tw,
+			"%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			relLabel,
+			statusCol,
+			revCol,
+			chartCol,
+			appVerCol,
+			updatedCol,
+			noteCol,
+		)
+	}
 	return tw.Flush()
 }

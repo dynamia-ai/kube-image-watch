@@ -33,16 +33,117 @@ type NamespaceDataView struct {
 	ReplicaSets         []*appsv1.ReplicaSet
 	ControllerRevisions []*appsv1.ControllerRevision
 	Pods                []*corev1.Pod
+	Secrets             []*corev1.Secret
 }
 
-// SnapshotBuilder builds WorkloadSnapshots from cached Kubernetes resources using upstream revision semantics.
+// SnapshotBuilder builds WorkloadSnapshots and HelmReleaseSnapshots from cached Kubernetes resources.
 type SnapshotBuilder struct {
-	matcher *matcher.Matcher
+	matcher      *matcher.Matcher
+	helmMatcher  *matcher.HelmMatcher
+	redactValues []string
 }
 
 // NewSnapshotBuilder creates a SnapshotBuilder bound to the compiled TargetRule matcher.
 func NewSnapshotBuilder(m *matcher.Matcher) *SnapshotBuilder {
 	return &SnapshotBuilder{matcher: m}
+}
+
+// WithHelmMatcher attaches an optional HelmMatcher and secret redaction list to SnapshotBuilder.
+func (sb *SnapshotBuilder) WithHelmMatcher(hm *matcher.HelmMatcher, redactValues ...string) *SnapshotBuilder {
+	sb.helmMatcher = hm
+	sb.redactValues = slices.Clone(redactValues)
+	return sb
+}
+
+// BuildNamespaceHelmReleases constructs sorted HelmReleaseSnapshots for all matching Helm releases in one namespace.
+func (sb *SnapshotBuilder) BuildNamespaceHelmReleases(
+	namespace string,
+	secrets []*corev1.Secret,
+	observedAt time.Time,
+) []model.HelmReleaseSnapshot {
+	if sb.helmMatcher == nil || len(secrets) == 0 {
+		return nil
+	}
+
+	grouped := make(map[string][]DecodedHelmRelease)
+	rulesByRelease := make(map[string]matcher.MatchedHelmRule)
+
+	for _, sec := range secrets {
+		if sec == nil || sec.DeletionTimestamp != nil || sec.Type != HelmReleaseObjectType {
+			continue
+		}
+		if sec.Namespace != "" && sec.Namespace != namespace {
+			continue
+		}
+		if labelName := strings.TrimSpace(sec.Labels["name"]); labelName != "" {
+			if _, ok := sb.helmMatcher.Match(model.HelmReleaseKey{Namespace: namespace, Name: labelName}); !ok {
+				continue
+			}
+		}
+		decoded, ok := DecodeHelmRelease(sec, sb.redactValues...)
+		if !ok {
+			continue
+		}
+		key := model.HelmReleaseKey{Namespace: namespace, Name: decoded.Name}
+		rule, matched := sb.helmMatcher.Match(key)
+		if !matched {
+			continue
+		}
+		rulesByRelease[decoded.Name] = rule
+		grouped[decoded.Name] = append(grouped[decoded.Name], decoded)
+	}
+
+	if len(grouped) == 0 {
+		return nil
+	}
+	out := make([]model.HelmReleaseSnapshot, 0, len(grouped))
+	for relName, revs := range grouped {
+		key := model.HelmReleaseKey{Namespace: namespace, Name: relName}
+		if snap, ok := assembleHelmReleaseSnapshot(key, rulesByRelease[relName], revs, observedAt); ok {
+			out = append(out, snap)
+		}
+	}
+	model.SortHelmReleases(out)
+	return out
+}
+
+// BuildSingleHelmRelease constructs the HelmReleaseSnapshot for a specific HelmReleaseKey if it exists and matches rules.
+func (sb *SnapshotBuilder) BuildSingleHelmRelease(
+	key model.HelmReleaseKey,
+	secrets []*corev1.Secret,
+	observedAt time.Time,
+) (*model.HelmReleaseSnapshot, bool) {
+	if sb.helmMatcher == nil {
+		return nil, false
+	}
+	rule, matched := sb.helmMatcher.Match(key)
+	if !matched {
+		return nil, false
+	}
+
+	var revs []DecodedHelmRelease
+	for _, sec := range secrets {
+		if sec == nil || sec.DeletionTimestamp != nil || sec.Type != HelmReleaseObjectType {
+			continue
+		}
+		if sec.Namespace != "" && sec.Namespace != key.Namespace {
+			continue
+		}
+		if labelName := strings.TrimSpace(sec.Labels["name"]); labelName != "" && labelName != key.Name {
+			continue
+		}
+		decoded, ok := DecodeHelmRelease(sec, sb.redactValues...)
+		if !ok || decoded.Name != key.Name {
+			continue
+		}
+		revs = append(revs, decoded)
+	}
+
+	snap, ok := assembleHelmReleaseSnapshot(key, rule, revs, observedAt)
+	if !ok {
+		return nil, false
+	}
+	return &snap, true
 }
 
 // BuildNamespaceWorkloads constructs sorted WorkloadSnapshots for all matching workloads in one namespace.

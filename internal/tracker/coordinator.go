@@ -32,10 +32,45 @@ type WorkloadSource interface {
 	StartAndSync(ctx context.Context) error
 	EnableLiveUpdates()
 	ListMatchedWorkloads(observedAt time.Time) []model.WorkloadSnapshot
+	ListMatchedHelmReleases(observedAt time.Time) []model.HelmReleaseSnapshot
 	HasRawWorkload(key model.WorkloadKey) bool
+	HasRawHelmRelease(key model.HelmReleaseKey) bool
 	MatchWorkloadRule(key model.WorkloadKey) (matcher.MatchedRule, bool)
 	Updates() <-chan kube.WorkloadUpdateEvent
+	HelmUpdates() <-chan kube.HelmReleaseUpdateEvent
 	HealthSnapshot(now time.Time) kube.HealthSnapshot
+}
+
+type helmBaselineMem struct {
+	key                  model.HelmReleaseKey
+	displayName          string
+	latestRevision       int
+	latestStatus         string
+	latestChartName      string
+	latestChartVersion   string
+	latestAppVersion     string
+	deployedRevision     int
+	deployedChartName    string
+	deployedChartVersion string
+	deployedAppVersion   string
+	lastFailedRevision   int
+}
+
+func (hb *helmBaselineMem) toPersisted() model.HelmReleaseBaseline {
+	return model.HelmReleaseBaseline{
+		Key:                  hb.key,
+		DisplayName:          hb.displayName,
+		LatestRevision:       hb.latestRevision,
+		LatestStatus:         hb.latestStatus,
+		LatestChartName:      hb.latestChartName,
+		LatestChartVersion:   hb.latestChartVersion,
+		LatestAppVersion:     hb.latestAppVersion,
+		DeployedRevision:     hb.deployedRevision,
+		DeployedChartName:    hb.deployedChartName,
+		DeployedChartVersion: hb.deployedChartVersion,
+		DeployedAppVersion:   hb.deployedAppVersion,
+		LastFailedRevision:   hb.lastFailedRevision,
+	}
 }
 
 type workloadBaselineMem struct {
@@ -87,6 +122,7 @@ type Options struct {
 	TrackerCfg         config.TrackerConfig
 	MaxPagesPerFlush   int
 	Matcher            *matcher.Matcher
+	HelmMatcher        *matcher.HelmMatcher
 	Source             WorkloadSource
 	Notifier           notify.Notifier
 	StateStore         state.Store
@@ -102,6 +138,7 @@ type Coordinator struct {
 	trackerCfg         config.TrackerConfig
 	maxPagesPerFlush   int
 	matcher            *matcher.Matcher
+	helmMatcher        *matcher.HelmMatcher
 	source             WorkloadSource
 	notifier           notify.Notifier
 	stateStore         state.Store
@@ -111,6 +148,9 @@ type Coordinator struct {
 	observed             map[model.WorkloadKey]model.WorkloadSnapshot
 	notified             map[model.WorkloadKey]*workloadBaselineMem
 	absentSince          map[model.WorkloadKey]time.Time
+	helmObserved         map[model.HelmReleaseKey]model.HelmReleaseSnapshot
+	helmNotified         map[model.HelmReleaseKey]*helmBaselineMem
+	helmAbsentSince      map[model.HelmReleaseKey]time.Time
 	batchSeq             uint64
 	activeBatchID        string
 	firstDirtyAt         time.Time
@@ -120,6 +160,7 @@ type Coordinator struct {
 	stateDirty           bool
 	inFlight             bool
 	inFlightTargets      map[inFlightTarget]struct{}
+	inFlightHelmTargets  map[model.HelmReleaseKey]struct{}
 	flushQueue           []model.ChangePage
 	pendingUncertainPage *model.ChangePage
 	retryAttempt         int
@@ -132,11 +173,12 @@ type Coordinator struct {
 	idleNotifyMu sync.Mutex
 	idleNotifyCh chan struct{}
 
-	snapMu          sync.RWMutex
-	bootstrapped    bool
-	inFlightSnap    bool
-	cachedWorkloads []model.WorkloadSnapshot
-	notifierHealth  model.NotifierHealth
+	snapMu             sync.RWMutex
+	bootstrapped       bool
+	inFlightSnap       bool
+	cachedWorkloads    []model.WorkloadSnapshot
+	cachedHelmReleases []model.HelmReleaseSnapshot
+	notifierHealth     model.NotifierHealth
 }
 
 // NewCoordinator constructs a Coordinator.
@@ -144,8 +186,24 @@ func NewCoordinator(opts Options) (*Coordinator, error) {
 	if opts.Source == nil {
 		return nil, errors.New("workload source is required")
 	}
-	if opts.Matcher == nil {
-		return nil, errors.New("matcher is required")
+	if opts.Matcher == nil && opts.HelmMatcher == nil {
+		return nil, errors.New("matcher or helmMatcher is required")
+	}
+	targetMatcher := opts.Matcher
+	if targetMatcher == nil {
+		var err error
+		targetMatcher, err = matcher.New(nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+	helmMatcher := opts.HelmMatcher
+	if helmMatcher == nil {
+		var err error
+		helmMatcher, err = matcher.NewHelmMatcher(nil)
+		if err != nil {
+			return nil, err
+		}
 	}
 	clock := opts.Clock
 	if clock == nil {
@@ -169,24 +227,29 @@ func NewCoordinator(opts Options) (*Coordinator, error) {
 	}
 
 	return &Coordinator{
-		clusterIdentity:    opts.ClusterIdentity,
-		targetsFingerprint: opts.TargetsFingerprint,
-		trackerCfg:         opts.TrackerCfg,
-		maxPagesPerFlush:   maxPages,
-		matcher:            opts.Matcher,
-		source:             opts.Source,
-		notifier:           opts.Notifier,
-		stateStore:         store,
-		clock:              clock,
-		logger:             logger,
-		observed:           make(map[model.WorkloadKey]model.WorkloadSnapshot),
-		notified:           make(map[model.WorkloadKey]*workloadBaselineMem),
-		absentSince:        make(map[model.WorkloadKey]time.Time),
-		inFlightTargets:    make(map[inFlightTarget]struct{}),
-		pageResultCh:       make(chan pageSendResult, 4),
-		summaryResultCh:    make(chan startupSummaryResult, 2),
-		syncReqCh:          make(chan chan struct{}),
-		idleNotifyCh:       make(chan struct{}),
+		clusterIdentity:     opts.ClusterIdentity,
+		targetsFingerprint:  opts.TargetsFingerprint,
+		trackerCfg:          opts.TrackerCfg,
+		maxPagesPerFlush:    maxPages,
+		matcher:             targetMatcher,
+		helmMatcher:         helmMatcher,
+		source:              opts.Source,
+		notifier:            opts.Notifier,
+		stateStore:          store,
+		clock:               clock,
+		logger:              logger,
+		observed:            make(map[model.WorkloadKey]model.WorkloadSnapshot),
+		notified:            make(map[model.WorkloadKey]*workloadBaselineMem),
+		absentSince:         make(map[model.WorkloadKey]time.Time),
+		helmObserved:        make(map[model.HelmReleaseKey]model.HelmReleaseSnapshot),
+		helmNotified:        make(map[model.HelmReleaseKey]*helmBaselineMem),
+		helmAbsentSince:     make(map[model.HelmReleaseKey]time.Time),
+		inFlightTargets:     make(map[inFlightTarget]struct{}),
+		inFlightHelmTargets: make(map[model.HelmReleaseKey]struct{}),
+		pageResultCh:        make(chan pageSendResult, 4),
+		summaryResultCh:     make(chan startupSummaryResult, 2),
+		syncReqCh:           make(chan chan struct{}),
+		idleNotifyCh:        make(chan struct{}),
 		notifierHealth: model.NotifierHealth{
 			State: initState,
 		},
@@ -201,6 +264,7 @@ func (c *Coordinator) Snapshot() model.ClusterSnapshot {
 	c.snapMu.RLock()
 	bootstrapped := c.bootstrapped
 	workloads := cloneWorkloadSlice(c.cachedWorkloads)
+	helmReleases := slices.Clone(c.cachedHelmReleases)
 	nh := c.notifierHealth
 	c.snapMu.RUnlock()
 
@@ -219,6 +283,7 @@ func (c *Coordinator) Snapshot() model.ClusterSnapshot {
 		GeneratedAt:       now,
 		NotifierHealth:    nh,
 		Workloads:         workloads,
+		HelmReleases:      helmReleases,
 	}
 }
 
@@ -232,9 +297,14 @@ func (c *Coordinator) Bootstrap(ctx context.Context) error {
 	c.source.EnableLiveUpdates()
 
 	// Step 2: Build complete initial observed snapshot.
-	initialList := c.source.ListMatchedWorkloads(c.clock.Now())
+	now := c.clock.Now()
+	initialList := c.source.ListMatchedWorkloads(now)
 	for _, w := range initialList {
 		c.observed[w.Key] = w
+	}
+	initialHelm := c.source.ListMatchedHelmReleases(now)
+	for _, hr := range initialHelm {
+		c.helmObserved[hr.Key] = hr
 	}
 
 	// Step 3: Cold-start baseline creation or persisted state verification & recovery.
@@ -245,6 +315,11 @@ func (c *Coordinator) Bootstrap(ctx context.Context) error {
 	if !exists {
 		for _, w := range initialList {
 			c.notified[w.Key] = buildSilentWorkloadBaseline(w)
+		}
+		for _, hr := range initialHelm {
+			if hr.LatestRevision > 0 {
+				c.helmNotified[hr.Key] = buildSilentHelmBaseline(hr)
+			}
 		}
 		c.persistBaseline(ctx)
 	} else {
@@ -344,6 +419,44 @@ func (c *Coordinator) restoreFromPersisted(ctx context.Context, persisted model.
 		}
 	}
 
+	for _, hb := range persisted.HelmReleases {
+		hObs, inObserved := c.helmObserved[hb.Key]
+		if inObserved {
+			mem := helmBaselineFromPersisted(hb)
+			mem.displayName = hObs.DisplayName
+			c.helmNotified[hb.Key] = mem
+			continue
+		}
+
+		// Helm release is absent from observed: distinguish rule exclusion vs genuine cluster uninstall.
+		if c.source.HasRawHelmRelease(hb.Key) {
+			dirtyPersist = true
+			continue
+		}
+		if _, canMatch := c.helmMatcher.Match(hb.Key); !canMatch {
+			dirtyPersist = true
+			continue
+		}
+		if !c.trackerCfg.NotifyHelmLifecycleEnabled() {
+			dirtyPersist = true
+			continue
+		}
+
+		c.helmNotified[hb.Key] = helmBaselineFromPersisted(hb)
+	}
+
+	if fpChanged {
+		for _, hObs := range c.helmObserved {
+			if hObs.LatestRevision <= 0 {
+				continue
+			}
+			if _, exists := c.helmNotified[hObs.Key]; !exists {
+				c.helmNotified[hObs.Key] = buildSilentHelmBaseline(hObs)
+				dirtyPersist = true
+			}
+		}
+	}
+
 	if dirtyPersist {
 		c.persistBaseline(ctx)
 	}
@@ -375,7 +488,16 @@ func (c *Coordinator) Run(ctx context.Context) error {
 			if !ok {
 				return nil
 			}
-			c.handleObservedBurst(ctx, ev)
+			c.applyObservedEvent(ev)
+			c.drainObservedBurst(ctx)
+			c.publishSnapshotLocked()
+
+		case hev, ok := <-c.source.HelmUpdates():
+			if !ok {
+				return nil
+			}
+			c.applyHelmObservedEvent(hev)
+			c.drainObservedBurst(ctx)
 			c.publishSnapshotLocked()
 
 		case res := <-c.pageResultCh:
@@ -418,8 +540,7 @@ func (c *Coordinator) Run(ctx context.Context) error {
 	}
 }
 
-func (c *Coordinator) handleObservedBurst(ctx context.Context, first kube.WorkloadUpdateEvent) {
-	c.applyObservedEvent(first)
+func (c *Coordinator) drainObservedBurst(ctx context.Context) {
 	for {
 		select {
 		case ev, ok := <-c.source.Updates():
@@ -428,6 +549,12 @@ func (c *Coordinator) handleObservedBurst(ctx context.Context, first kube.Worklo
 				return
 			}
 			c.applyObservedEvent(ev)
+		case hev, ok := <-c.source.HelmUpdates():
+			if !ok {
+				c.reconcile(ctx)
+				return
+			}
+			c.applyHelmObservedEvent(hev)
 		default:
 			c.reconcile(ctx)
 			return
@@ -439,7 +566,18 @@ func (c *Coordinator) tryStepPending(ctx context.Context) bool {
 	select {
 	case ev, ok := <-c.source.Updates():
 		if ok {
-			c.handleObservedBurst(ctx, ev)
+			c.applyObservedEvent(ev)
+			c.drainObservedBurst(ctx)
+			return true
+		}
+	default:
+	}
+
+	select {
+	case hev, ok := <-c.source.HelmUpdates():
+		if ok {
+			c.applyHelmObservedEvent(hev)
+			c.drainObservedBurst(ctx)
 			return true
 		}
 	default:
@@ -557,6 +695,20 @@ func (c *Coordinator) applyObservedEvent(ev kube.WorkloadUpdateEvent) {
 	}
 }
 
+func (c *Coordinator) applyHelmObservedEvent(ev kube.HelmReleaseUpdateEvent) {
+	if ev.Exists && ev.Snapshot != nil {
+		c.helmObserved[ev.Key] = *ev.Snapshot
+		delete(c.helmAbsentSince, ev.Key)
+		return
+	}
+	delete(c.helmObserved, ev.Key)
+	if _, tracked := c.helmNotified[ev.Key]; tracked {
+		if _, hasAbsent := c.helmAbsentSince[ev.Key]; !hasAbsent {
+			c.helmAbsentSince[ev.Key] = c.clock.Now()
+		}
+	}
+}
+
 func (c *Coordinator) stopAllTimers() {
 	if c.debounceTimer != nil {
 		c.debounceTimer.Stop()
@@ -621,12 +773,22 @@ func (c *Coordinator) publishSnapshotLocked() {
 	}
 	model.SortWorkloads(workloads)
 
+	var helmReleases []model.HelmReleaseSnapshot
+	if len(c.helmObserved) > 0 {
+		helmReleases = make([]model.HelmReleaseSnapshot, 0, len(c.helmObserved))
+		for _, hr := range c.helmObserved {
+			helmReleases = append(helmReleases, hr)
+		}
+		model.SortHelmReleases(helmReleases)
+	}
+
 	pendingCount := c.computePendingChangeCount()
 
 	c.snapMu.Lock()
 	c.bootstrapped = true
 	c.inFlightSnap = c.inFlight
 	c.cachedWorkloads = workloads
+	c.cachedHelmReleases = helmReleases
 	c.notifierHealth.PendingChanges = pendingCount
 	c.snapMu.Unlock()
 }

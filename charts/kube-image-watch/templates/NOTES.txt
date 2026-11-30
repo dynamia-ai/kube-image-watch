@@ -5,7 +5,7 @@ Cluster display name: {{ .Values.config.cluster.name }}
 {{- if $nsRaw }}
 Watched namespaces (read-only Role/RoleBinding): {{ join ", " (splitList "\n" $nsRaw) }}
 {{- else }}
-WARNING: No target rules are configured in config.targets. Configure at least one rule in config.targets.
+WARNING: No target rules are configured in config.targets or config.helmTargets. Configure at least one rule.
 {{- end }}
 {{- if not (or .Values.feishu.existingSecret .Values.feishu.webhookURL) }}
 WARNING: Neither feishu.existingSecret nor feishu.webhookURL is set. Configure one so notifications can be delivered.
