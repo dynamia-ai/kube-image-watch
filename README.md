@@ -1,6 +1,6 @@
 # kube-image-watch
 
-`kube-image-watch` 是面向共享测试与生产环境的只读 Kubernetes 镜像变更监控与飞书通知服务。服务持续观测指定命名空间内 `Deployment`、`DaemonSet`、`StatefulSet` 的期望镜像声明与所属活跃 Pod 实际运行分布，在抑制扩缩容和常规重启噪声的同时，把真实的镜像版本变更与版本总览推送至飞书群自定义机器人。
+`kube-image-watch` 是面向共享测试与生产环境的只读 Kubernetes 镜像与 Helm Release 版本变更监控服务。服务持续观测指定命名空间内 `Deployment`、`DaemonSet`、`StatefulSet` 的期望镜像声明、所属活跃 Pod 实际运行分布，以及可选的 Helm Release（Chart 版本与 Revision）变更，在抑制扩缩容、常规重启和 `pending-*` 暂态噪声的同时，把真实版本变更与版本总览推送至飞书群自定义机器人。
 
 详细架构与状态机边界见 [设计方案](docs/design.md)。
 
@@ -8,9 +8,10 @@
 
 - 双层运行快照：同时展示 Workload `spec.template` 声明的期望镜像与沿完整控制器 `ownerReferences` 属主链聚合的活跃 Pod 运行分布，清晰区分整体 `Ready` 与目标版本 `UpdatedReady`，直观暴露 `ImagePullBackOff` 或 `StatefulSet` 分区更新中的新旧并存状态。
 - 精确识别镜像变更：支持 Spec 镜像引用变更（`SpecUpdated`）与可变 Tag（如 `:latest`、`-dev`）目标 revision 运行态摘要变更（`DigestUpdated`），严格隔离无控制器属主的临时调试 Pod。
-- 防误报基线协调：内置四步启动屏障、冷启动及慢拉取首摘要静默锁存、同名 Workload 重建 UID 切换基线保留，以及多副本混跑下的采样完备性统一不变式。
-- 可靠异步飞书投递：支持飞书自定义机器人 Webhook v2、HMAC-SHA256 动态加签、Card JSON 2.0、按容器项 18 KiB 安全切页、按页增量提交基线、双窗口共享限流器，以及 `5xx`/超时后的粘性待确认页重试收敛。
-- 逐资源流健康观测：解耦 `/version` API 探针与各监控命名空间 6 类 Informer 的 Watch 流健康状态，流持续异常超过阈值自动将快照标记为 `stale` 并使 `/readyz` 返回 `503`。
+- Helm Release / Chart 版本监听（可选）：按命名空间与 `owner=helm` 标签最小化监听 `helm.sh/release.v1` Secret 元数据（严格只反序列化 Chart 名、版本、`appVersion` 与部署状态，绝不解析或打印 `values` 与 `manifest`），支持 `notifyOn: chart | revision`、暂态 `pending-*` 抑制、最新尝试 `failed` 橙色警示（同步展示上次成功 `deployed` 的生效版本），并与同一去抖窗口内的镜像变更合并为同一批次卡片。
+- 防误报基线协调：内置四步启动屏障、冷启动及慢拉取首摘要静默锁存、同名 Workload 重建 UID 切换基线保留、`helm --history-max` 旧历史清理零误报，以及多副本混跑下的采样完备性统一不变式。
+- 可靠异步飞书投递：支持飞书自定义机器人 Webhook v2、HMAC-SHA256 动态加签、Card JSON 2.0、按最小变更项 18 KiB 安全切页、按页增量提交基线、双窗口共享限流器，以及 `5xx`/超时后的粘性待确认页重试收敛。
+- 逐资源流健康观测：解耦 `/version` API 探针与各监控命名空间必需 Informer（含启用 `helmTargets` 时的 `secrets` 流）的 Watch 流健康状态，流持续异常超过阈值自动将快照标记为 `stale` 并使 `/readyz` 返回 `503`。
 
 ## 快速开始
 
@@ -81,7 +82,7 @@ export FEISHU_WEBHOOK_SECRET="<secret>"
 
 ### 使用 Helm Chart 安装（推荐）
 
-仓库内置通用 Helm Chart（[`charts/kube-image-watch`](charts/kube-image-watch)），会自动从 `config.targets`（以及 `rbac.additionalNamespaces`）提取去重后的目标命名空间，仅为这些命名空间生成最小只读 `Role` 与 `RoleBinding`，不创建任何 `ClusterRole`。
+仓库内置通用 Helm Chart（[`charts/kube-image-watch`](charts/kube-image-watch)），会自动根据 `config.targets`（含 `rbac.additionalNamespaces`）与 `config.helmTargets` 按命名空间分别渲染最小只读 `Role` 与 `RoleBinding`（仅为配置在 `config.helmTargets` 中的命名空间授予只读 `secrets` 权限，未启用 `helmTargets` 的命名空间绝不授予 `secrets` 权限），不创建任何 `ClusterRole`。
 
 准备 `values.yaml`：
 
@@ -106,6 +107,7 @@ config:
     name: gpu-staging
   tracker:
     notifyOnStartup: false
+    notifyHelmLifecycle: true
   targets:
     - namespace: ml-system
       kinds: [Deployment]
@@ -119,6 +121,12 @@ config:
     - namespace: app-system
       kinds: [Deployment, StatefulSet]
       names: [model-api, web-ui, postgresql]
+  helmTargets:
+    - namespace: ml-system
+      releases: [gpu-stack]
+      displayName: GPU Stack
+      notifyOn: chart
+      notifyFailed: true
 ```
 
 执行安装或升级：

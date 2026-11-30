@@ -2,15 +2,21 @@ package kube_test
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"runtime"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -20,6 +26,7 @@ import (
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
 
@@ -913,3 +920,381 @@ func (s *scriptedWatchLW) Watch(_ metav1.ListOptions) (watch.Interface, error) {
 }
 
 var _ cache.ListerWatcher = (*scriptedWatchLW)(nil)
+
+func TestDecodeHelmReleaseGzipPlainLimitCorruptionAndNoValuesLeak(t *testing.T) {
+	sensitiveValue := "SUPER_SENSITIVE_DB_PASSWORD_VALUE_999"
+	sensitiveManifest := "SUPER_SENSITIVE_MANIFEST_TLS_KEY_888"
+	longHookDesc := "Upgrade failed calling https://open.feishu.cn/open-apis/bot/v2/hook/leak-tok-123 with secret=my-sec: " + strings.Repeat("诊断详情", 90)
+
+	rawPayload := map[string]any{
+		"name":      "gpu-stack",
+		"namespace": "ml-system",
+		"version":   55,
+		"info": map[string]any{
+			"status":        "failed",
+			"description":   longHookDesc,
+			"last_deployed": "2026-11-28T10:15:30+08:00",
+		},
+		"chart": map[string]any{
+			"metadata": map[string]any{
+				"name":       "gpu-stack",
+				"version":    "0.22.3",
+				"appVersion": "v1.4.0",
+			},
+		},
+		"config": map[string]any{
+			"databasePassword": sensitiveValue,
+		},
+		"manifest": sensitiveManifest,
+	}
+	jsonBytes, err := json.Marshal(rawPayload)
+	require.NoError(t, err)
+
+	// 1. Standard double-encoded (base64 of gzipped JSON) Helm v3/v4 Secret.
+	gzSec := makeHelmSecret("ml-system", "gpu-stack", 55, "failed", encodeHelmPayload(t, jsonBytes, true))
+	decoded, ok := kube.DecodeHelmRelease(gzSec, "my-sec")
+	require.True(t, ok)
+	assert.Equal(t, "gpu-stack", decoded.Name)
+	assert.Equal(t, 55, decoded.Revision)
+	assert.Equal(t, "failed", decoded.Status)
+	assert.Equal(t, "gpu-stack", decoded.ChartName)
+	assert.Equal(t, "0.22.3", decoded.ChartVersion)
+	assert.Equal(t, "v1.4.0", decoded.AppVersion)
+	assert.NotContains(t, decoded.Description, "leak-tok-123")
+	assert.NotContains(t, decoded.Description, "my-sec")
+	assert.LessOrEqual(t, utf8.RuneCountInString(decoded.Description), kube.MaxHelmDescriptionRunes+3)
+
+	// Ensure values (config) and manifest are NEVER present in decoded struct or assembled HelmReleaseSnapshot JSON.
+	hm, err := matcher.NewHelmMatcher([]config.HelmTargetRule{{Namespace: "ml-system"}})
+	require.NoError(t, err)
+	sb := kube.NewSnapshotBuilder(nil).WithHelmMatcher(hm, "my-sec")
+	snaps := sb.BuildNamespaceHelmReleases("ml-system", []*corev1.Secret{gzSec}, time.Now())
+	require.Len(t, snaps, 1)
+	snapJSON, err := json.Marshal(snaps[0])
+	require.NoError(t, err)
+	assert.NotContains(t, string(snapJSON), sensitiveValue)
+	assert.NotContains(t, string(snapJSON), sensitiveManifest)
+	assert.NotContains(t, string(snapJSON), "leak-tok-123")
+
+	// 2. Uncompressed (base64 of plain JSON without gzip) compatibility.
+	plainSec := makeHelmSecret("ml-system", "gpu-stack", 54, "deployed", encodeHelmPayload(t, jsonBytes, false))
+	decodedPlain, ok := kube.DecodeHelmRelease(plainSec)
+	require.True(t, ok)
+	assert.Equal(t, "gpu-stack", decodedPlain.Name)
+
+	// 3. 16 MiB decompression bomb protection: 17 MiB of spaces inside valid JSON compresses to a few KB, MUST be rejected!
+	var bombBuf bytes.Buffer
+	gzWriter := gzip.NewWriter(&bombBuf)
+	_, err = gzWriter.Write([]byte(`{"name":"bomb","version":1,"info":{"status":"deployed"},"pad":"`))
+	require.NoError(t, err)
+	chunk := bytes.Repeat([]byte("A"), 64*1024)
+	for range (kube.MaxHelmReleaseBytes / len(chunk)) + 8 {
+		_, err = gzWriter.Write(chunk)
+		require.NoError(t, err)
+	}
+	_, err = gzWriter.Write([]byte(`"}`))
+	require.NoError(t, err)
+	require.NoError(t, gzWriter.Close())
+
+	bombB64 := []byte(base64.StdEncoding.EncodeToString(bombBuf.Bytes()))
+	bombSec := makeHelmSecret("ml-system", "bomb", 1, "deployed", bombB64)
+	_, ok = kube.DecodeHelmRelease(bombSec)
+	assert.False(t, ok, "payload exceeding 16 MiB limit must be rejected")
+
+	// 4. Non-helm Secret (Opaque / TLS) and corrupted base64/gzip/JSON are safely skipped.
+	tlsSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ml-system", Name: "tls-cert", Labels: map[string]string{"owner": "helm"}},
+		Type:       corev1.SecretTypeTLS,
+		Data:       map[string][]byte{"release": encodeHelmPayload(t, jsonBytes, true)},
+	}
+	_, ok = kube.DecodeHelmRelease(tlsSec)
+	assert.False(t, ok)
+
+	corruptB64 := makeHelmSecret("ml-system", "bad1", 1, "deployed", []byte("!!!not-base64!!!"))
+	_, ok = kube.DecodeHelmRelease(corruptB64)
+	assert.False(t, ok)
+
+	corruptGzip := makeHelmSecret("ml-system", "bad2", 1, "deployed", []byte(base64.StdEncoding.EncodeToString([]byte{0x1f, 0x8b, 0x08, 0xff, 0x00})))
+	_, ok = kube.DecodeHelmRelease(corruptGzip)
+	assert.False(t, ok)
+}
+
+func TestHelmSnapshotDualLayerPendingAndWatcherLabelSelectorAndStreamHealth(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	fc := clocktest.NewFakeClock(time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC))
+
+	// 1. When helmTargets is empty, NO secrets stream is registered or watched!
+	mWorkloads, err := matcher.New([]config.TargetRule{{Namespace: "ns-workload"}})
+	require.NoError(t, err)
+	var mu sync.Mutex
+	var watchedResources []string
+
+	clientEmptyHelm := fake.NewClientset()
+	wNoHelm, err := kube.NewWatcher(kube.WatcherOptions{
+		Client:     clientEmptyHelm,
+		Matcher:    mWorkloads,
+		TrackerCfg: config.DefaultConfig().Tracker,
+		Clock:      fc,
+		ListerWatcherFactory: func(_ kubernetes.Interface, ns, res string) cache.ListerWatcher {
+			mu.Lock()
+			watchedResources = append(watchedResources, ns+"/"+res)
+			mu.Unlock()
+			return &recordingSecretLW{res: res}
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, wNoHelm.StartAndSync(ctx))
+	mu.Lock()
+	for _, r := range watchedResources {
+		assert.NotContains(t, r, "secrets", "empty helmTargets must not start any Secret informer")
+	}
+	mu.Unlock()
+
+	// 2. When helmTargets is configured:
+	//    - Enforces LabelSelector: "owner=helm" on List & Watch;
+	//    - Dual-layer snapshot tracks DeployedRevision (54) + LatestRevision (55 failed) + PendingRevision (56 pending-upgrade);
+	//    - Independent secrets stream failure triggers stale even while /version API probes succeed!
+	hm, err := matcher.NewHelmMatcher([]config.HelmTargetRule{
+		{Namespace: "ns-helm", Releases: []string{"gpu-stack"}, DisplayName: "GPU Stack"},
+	})
+	require.NoError(t, err)
+
+	sec53Superseded := buildHelmTestSecret(t, "gpu-stack", 53, "superseded", "0.21.0", "v1.3.0", "Superseded")
+	sec54Deployed := buildHelmTestSecret(t, "gpu-stack", 54, "deployed", "0.22.0", "v1.4.0", "Upgrade complete")
+	sec55Failed := buildHelmTestSecret(t, "gpu-stack", 55, "failed", "0.23.0", "v1.5.0", "Upgrade failed: timed out")
+	sec56Pending := buildHelmTestSecret(t, "gpu-stack", 56, "pending-upgrade", "0.23.1", "v1.5.1", "Preparing upgrade")
+	secUnmatched := buildHelmTestSecret(t, "unrelated-release", 1, "deployed", "0.1.0", "v0.1.0", "Install complete")
+
+	secLW := &recordingSecretLW{
+		res: kube.ResourceSecrets,
+		initialSecrets: []corev1.Secret{
+			*sec53Superseded,
+			*sec54Deployed,
+			*sec55Failed,
+			*sec56Pending,
+			*secUnmatched,
+		},
+	}
+
+	wHelmOnly, err := kube.NewWatcher(kube.WatcherOptions{
+		Client:      clientEmptyHelm,
+		HelmMatcher: hm,
+		TrackerCfg:  config.DefaultConfig().Tracker,
+		Clock:       fc,
+		ListerWatcherFactory: func(_ kubernetes.Interface, ns, res string) cache.ListerWatcher {
+			assert.Equal(t, "ns-helm", ns)
+			assert.Equal(t, kube.ResourceSecrets, res, "helm-only namespace must ONLY watch secrets")
+			return secLW
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, wHelmOnly.StartAndSync(ctx))
+
+	assert.Equal(t, "owner=helm", secLW.LastListSelector())
+	require.Eventually(t, func() bool {
+		return secLW.LastWatchSelector() == "owner=helm"
+	}, 2*time.Second, 10*time.Millisecond)
+
+	snaps := wHelmOnly.ListMatchedHelmReleases(fc.Now())
+	require.Len(t, snaps, 1)
+	hr := snaps[0]
+	assert.Equal(t, "GPU Stack", hr.DisplayName)
+	assert.Equal(t, 55, hr.LatestRevision)
+	assert.Equal(t, "failed", hr.LatestStatus)
+	assert.Equal(t, "0.23.0", hr.LatestChartVersion)
+	assert.Equal(t, 54, hr.DeployedRevision)
+	assert.Equal(t, "0.22.0", hr.DeployedChartVersion)
+	assert.Equal(t, 56, hr.PendingRevision)
+	assert.Equal(t, "pending-upgrade", hr.PendingStatus)
+
+	// Simulate persistent secrets RBAC 403 error while /version API probe keeps succeeding -> enters stale!
+	secLW.SetPersistentErr(errors.New("secrets is forbidden"))
+	secLW.SendWatchError(http.StatusForbidden, "secrets is forbidden")
+	waitUntilStreamUnhealthy(t, wHelmOnly.Health(), fc)
+
+	fc.Advance(95 * time.Second)
+	wHelmOnly.Health().RecordAPIProbe(nil)
+
+	hs := wHelmOnly.HealthSnapshot(fc.Now())
+	assert.True(t, hs.APIReachable)
+	assert.Equal(t, model.SyncStatusStale, hs.SyncStatus)
+	require.Len(t, hs.UnhealthyStreams, 1)
+	assert.Equal(t, "ns-helm", hs.UnhealthyStreams[0].Namespace)
+	assert.Equal(t, kube.ResourceSecrets, hs.UnhealthyStreams[0].Resource)
+}
+
+func TestHelmRetainedUninstallDoesNotExposeAnActiveRelease(t *testing.T) {
+	hm, err := matcher.NewHelmMatcher([]config.HelmTargetRule{{Namespace: "ns-helm"}})
+	require.NoError(t, err)
+	builder := kube.NewSnapshotBuilder(nil).WithHelmMatcher(hm)
+	key := model.HelmReleaseKey{Namespace: "ns-helm", Name: "app"}
+	deployed := buildHelmTestSecret(t, key.Name, 1, "deployed", "0.1.0", "v1", "")
+	uninstalled := buildHelmTestSecret(t, key.Name, 2, "uninstalled", "0.2.0", "v2", "")
+	now := time.Now()
+	history := []*corev1.Secret{deployed, uninstalled}
+	assert.Empty(t, builder.BuildNamespaceHelmReleases(key.Namespace, history, now))
+	_, exists := builder.BuildSingleHelmRelease(key, history, now)
+	assert.False(t, exists)
+
+	failedReinstall := buildHelmTestSecret(t, key.Name, 3, "failed", "0.3.0", "v3", "")
+	snap, exists := builder.BuildSingleHelmRelease(key, append(history, failedReinstall), now)
+	require.True(t, exists)
+	assert.Equal(t, 3, snap.LatestRevision)
+	assert.Zero(t, snap.DeployedRevision)
+}
+
+func waitUntilStreamUnhealthy(t *testing.T, hm *kube.HealthMonitor, fc *clocktest.FakeClock) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(hm.Snapshot(fc.Now()).UnhealthyStreams) > 0 {
+			return
+		}
+		runtime.Gosched()
+	}
+	require.NotEmpty(t, hm.Snapshot(fc.Now()).UnhealthyStreams, "expected unhealthy stream")
+}
+
+func encodeHelmPayload(t *testing.T, jsonBytes []byte, compress bool) []byte {
+	t.Helper()
+	raw := jsonBytes
+	if compress {
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		_, err := gz.Write(jsonBytes)
+		require.NoError(t, err)
+		require.NoError(t, gz.Close())
+		raw = buf.Bytes()
+	}
+	return []byte(base64.StdEncoding.EncodeToString(raw))
+}
+
+func makeHelmSecret(ns, relName string, rev int, status string, dataRelease []byte) *corev1.Secret {
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      fmt.Sprintf("sh.helm.release.v1.%s.v%d", relName, rev),
+			Labels: map[string]string{
+				"owner":   "helm",
+				"name":    relName,
+				"status":  status,
+				"version": fmt.Sprintf("%d", rev),
+			},
+		},
+		Type: kube.HelmReleaseObjectType,
+		Data: map[string][]byte{
+			"release": dataRelease,
+		},
+	}
+}
+
+func buildHelmTestSecret(
+	t *testing.T,
+	relName string,
+	rev int,
+	status, chartVer, appVer, desc string,
+) *corev1.Secret {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{
+		"name":      relName,
+		"namespace": "ns-helm",
+		"version":   rev,
+		"info": map[string]any{
+			"status":        status,
+			"description":   desc,
+			"last_deployed": "2026-11-28T12:00:00Z",
+		},
+		"chart": map[string]any{
+			"metadata": map[string]any{
+				"name":       relName,
+				"version":    chartVer,
+				"appVersion": appVer,
+			},
+		},
+	})
+	require.NoError(t, err)
+	return makeHelmSecret("ns-helm", relName, rev, status, encodeHelmPayload(t, payload, true))
+}
+
+type recordingSecretLW struct {
+	mu             sync.Mutex
+	res            string
+	initialSecrets []corev1.Secret
+	persistentErr  error
+	listSelector   string
+	watchSelector  string
+	lastWatch      *scriptedWatch
+}
+
+func (r *recordingSecretLW) IsWatchListSemanticsUnSupported() bool { return true }
+
+func (r *recordingSecretLW) SetPersistentErr(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.persistentErr = err
+}
+
+func (r *recordingSecretLW) List(opts metav1.ListOptions) (k8sruntime.Object, error) {
+	r.mu.Lock()
+	r.listSelector = opts.LabelSelector
+	err := r.persistentErr
+	items := slices.Clone(r.initialSecrets)
+	r.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	switch r.res {
+	case kube.ResourceDeployments:
+		return &appsv1.DeploymentList{}, nil
+	case kube.ResourceDaemonSets:
+		return &appsv1.DaemonSetList{}, nil
+	case kube.ResourceStatefulSets:
+		return &appsv1.StatefulSetList{}, nil
+	case kube.ResourceReplicaSets:
+		return &appsv1.ReplicaSetList{}, nil
+	case kube.ResourceControllerRevisions:
+		return &appsv1.ControllerRevisionList{}, nil
+	case kube.ResourcePods:
+		return &corev1.PodList{}, nil
+	case kube.ResourceSecrets:
+		return &corev1.SecretList{Items: items}, nil
+	default:
+		return &corev1.PodList{}, nil
+	}
+}
+
+func (r *recordingSecretLW) Watch(opts metav1.ListOptions) (watch.Interface, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.watchSelector = opts.LabelSelector
+	if r.persistentErr != nil {
+		return nil, r.persistentErr
+	}
+	sw := newScriptedWatch()
+	r.lastWatch = sw
+	return sw, nil
+}
+
+func (r *recordingSecretLW) LastListSelector() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.listSelector
+}
+
+func (r *recordingSecretLW) LastWatchSelector() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.watchSelector
+}
+
+func (r *recordingSecretLW) SendWatchError(code int32, msg string) {
+	r.mu.Lock()
+	sw := r.lastWatch
+	r.mu.Unlock()
+	if sw != nil {
+		sw.SendError(code, msg)
+		sw.Close()
+	}
+}

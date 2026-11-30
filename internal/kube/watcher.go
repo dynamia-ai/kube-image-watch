@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +32,20 @@ type WorkloadUpdateEvent struct {
 	Exists   bool
 }
 
+// HelmReleaseUpdateEvent carries a release update or a namespace rescan when a deletion cannot be attributed to one release.
+type HelmReleaseUpdateEvent struct {
+	Key      model.HelmReleaseKey
+	Snapshot *model.HelmReleaseSnapshot
+	Exists   bool
+	Rescan   *HelmNamespaceRescan
+}
+
+// HelmNamespaceRescan lists all matching releases currently in the namespace cache.
+type HelmNamespaceRescan struct {
+	Namespace string
+	Releases  []model.HelmReleaseSnapshot
+}
+
 type nsStores struct {
 	deployments         cache.SharedIndexInformer
 	daemonSets          cache.SharedIndexInformer
@@ -38,6 +53,7 @@ type nsStores struct {
 	replicaSets         cache.SharedIndexInformer
 	controllerRevisions cache.SharedIndexInformer
 	pods                cache.SharedIndexInformer
+	secrets             cache.SharedIndexInformer
 }
 
 // ListerWatcherFactory allows overriding per-namespace ListerWatchers in deterministic Watch stream tests.
@@ -49,6 +65,8 @@ type Watcher struct {
 	clock            model.Clock
 	logger           *slog.Logger
 	matcher          *matcher.Matcher
+	helmMatcher      *matcher.HelmMatcher
+	redactValues     []string
 	builder          *SnapshotBuilder
 	health           *HealthMonitor
 	resyncPeriod     time.Duration
@@ -63,12 +81,15 @@ type Watcher struct {
 
 	readyForEvents atomic.Bool
 	updatesCh      chan WorkloadUpdateEvent
+	helmUpdatesCh  chan HelmReleaseUpdateEvent
 }
 
 // WatcherOptions configures Watcher creation.
 type WatcherOptions struct {
 	Client               kubernetes.Interface
 	Matcher              *matcher.Matcher
+	HelmMatcher          *matcher.HelmMatcher
+	RedactValues         []string
 	TrackerCfg           config.TrackerConfig
 	Clock                model.Clock
 	Logger               *slog.Logger
@@ -80,9 +101,26 @@ func NewWatcher(opts WatcherOptions) (*Watcher, error) {
 	if opts.Client == nil {
 		return nil, errors.New("kubernetes client is required")
 	}
-	if opts.Matcher == nil {
-		return nil, errors.New("target matcher is required")
+	if opts.Matcher == nil && opts.HelmMatcher == nil {
+		return nil, errors.New("at least one of target matcher or helm matcher is required")
 	}
+	targetMatcher := opts.Matcher
+	if targetMatcher == nil {
+		var err error
+		targetMatcher, err = matcher.New(nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+	helmMatcher := opts.HelmMatcher
+	if helmMatcher == nil {
+		var err error
+		helmMatcher, err = matcher.NewHelmMatcher(nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	clock := opts.Clock
 	if clock == nil {
 		clock = model.NewRealClock()
@@ -96,33 +134,48 @@ func NewWatcher(opts WatcherOptions) (*Watcher, error) {
 		lwFactory = defaultListerWatcher
 	}
 
-	namespaces := opts.Matcher.Namespaces()
+	workloadNamespaces := targetMatcher.Namespaces()
+	helmNamespaces := helmMatcher.Namespaces()
+
 	health := NewHealthMonitor(
 		clock,
-		namespaces,
+		workloadNamespaces,
 		opts.TrackerCfg.StaleThreshold,
 		opts.TrackerCfg.WatchStableDuration(),
 	).WithLogger(logger)
+	for _, ns := range helmNamespaces {
+		health.RegisterStream(ns, ResourceSecrets)
+	}
+
+	builder := NewSnapshotBuilder(targetMatcher).WithHelmMatcher(helmMatcher, opts.RedactValues...)
 
 	return &Watcher{
 		client:           opts.Client,
 		clock:            clock,
 		logger:           logger,
-		matcher:          opts.Matcher,
-		builder:          NewSnapshotBuilder(opts.Matcher),
+		matcher:          targetMatcher,
+		helmMatcher:      helmMatcher,
+		redactValues:     slices.Clone(opts.RedactValues),
+		builder:          builder,
 		health:           health,
 		resyncPeriod:     opts.TrackerCfg.ResyncPeriod,
 		apiProbeInterval: opts.TrackerCfg.APIProbeInterval,
 		lwFactory:        lwFactory,
-		stores:           make(map[string]*nsStores, len(namespaces)),
+		stores:           make(map[string]*nsStores, len(workloadNamespaces)+len(helmNamespaces)),
 		rsOwners:         make(map[types.UID]model.WorkloadKey),
 		updatesCh:        make(chan WorkloadUpdateEvent, 1024),
+		helmUpdatesCh:    make(chan HelmReleaseUpdateEvent, 512),
 	}, nil
 }
 
 // Updates returns the stream of live WorkloadSnapshot updates emitted after EnableLiveUpdates is called.
 func (w *Watcher) Updates() <-chan WorkloadUpdateEvent {
 	return w.updatesCh
+}
+
+// HelmUpdates returns the stream of live HelmReleaseSnapshot updates emitted after EnableLiveUpdates is called.
+func (w *Watcher) HelmUpdates() <-chan HelmReleaseUpdateEvent {
+	return w.helmUpdatesCh
 }
 
 // Health returns the underlying HealthMonitor for freshness inspection.
@@ -143,30 +196,61 @@ func (w *Watcher) StartAndSync(ctx context.Context) error {
 
 	w.probeAPIServer(ctx)
 
-	var syncFuncs []cache.InformerSynced
+	workloadNsSet := make(map[string]bool)
 	for _, ns := range w.matcher.Namespaces() {
-		st, err := w.initNamespaceInformers(ctx, ns)
+		workloadNsSet[ns] = true
+	}
+	helmNsSet := make(map[string]bool)
+	for _, ns := range w.helmMatcher.Namespaces() {
+		helmNsSet[ns] = true
+	}
+	allNsSet := make(map[string]struct{}, len(workloadNsSet)+len(helmNsSet))
+	for ns := range workloadNsSet {
+		allNsSet[ns] = struct{}{}
+	}
+	for ns := range helmNsSet {
+		allNsSet[ns] = struct{}{}
+	}
+	allNamespaces := make([]string, 0, len(allNsSet))
+	for ns := range allNsSet {
+		allNamespaces = append(allNamespaces, ns)
+	}
+	slices.Sort(allNamespaces)
+
+	var syncFuncs []cache.InformerSynced
+	for _, ns := range allNamespaces {
+		st, err := w.initNamespaceInformers(ctx, ns, workloadNsSet[ns], helmNsSet[ns])
 		if err != nil {
 			return err
 		}
 		w.stores[ns] = st
-		syncFuncs = append(syncFuncs,
-			st.deployments.HasSynced,
-			st.daemonSets.HasSynced,
-			st.statefulSets.HasSynced,
-			st.replicaSets.HasSynced,
-			st.controllerRevisions.HasSynced,
-			st.pods.HasSynced,
-		)
+		if st.deployments != nil {
+			syncFuncs = append(syncFuncs,
+				st.deployments.HasSynced,
+				st.daemonSets.HasSynced,
+				st.statefulSets.HasSynced,
+				st.replicaSets.HasSynced,
+				st.controllerRevisions.HasSynced,
+				st.pods.HasSynced,
+			)
+		}
+		if st.secrets != nil {
+			syncFuncs = append(syncFuncs, st.secrets.HasSynced)
+		}
 	}
 
 	for _, st := range w.stores {
-		go st.deployments.Run(ctx.Done())
-		go st.daemonSets.Run(ctx.Done())
-		go st.statefulSets.Run(ctx.Done())
-		go st.replicaSets.Run(ctx.Done())
-		go st.controllerRevisions.Run(ctx.Done())
-		go st.pods.Run(ctx.Done())
+		if st.deployments != nil {
+			go st.deployments.Run(ctx.Done())
+			go st.daemonSets.Run(ctx.Done())
+			go st.statefulSets.Run(ctx.Done())
+			go st.replicaSets.Run(ctx.Done())
+			go st.controllerRevisions.Run(ctx.Done())
+			go st.pods.Run(ctx.Done())
+		}
+		if st.secrets != nil {
+			go st.secrets.Run(ctx.Done())
+		}
 	}
 
 	if !cache.WaitForCacheSync(ctx.Done(), syncFuncs...) {
@@ -212,6 +296,25 @@ func (w *Watcher) ListMatchedWorkloads(observedAt time.Time) []model.WorkloadSna
 	return all
 }
 
+// ListMatchedHelmReleases builds the full deterministic list of currently matched HelmReleaseSnapshots across all namespaces.
+func (w *Watcher) ListMatchedHelmReleases(observedAt time.Time) []model.HelmReleaseSnapshot {
+	namespaces := w.helmMatcher.Namespaces()
+	if len(namespaces) == 0 {
+		return nil
+	}
+	var all []model.HelmReleaseSnapshot
+	for _, ns := range namespaces {
+		st, ok := w.stores[ns]
+		if !ok || st.secrets == nil {
+			continue
+		}
+		secs := castSlice[*corev1.Secret](st.secrets.GetStore().List())
+		all = append(all, w.builder.BuildNamespaceHelmReleases(ns, secs, observedAt)...)
+	}
+	model.SortHelmReleases(all)
+	return all
+}
+
 // HasRawWorkload reports whether the underlying workload controller exists in the cluster cache regardless of target filters.
 func (w *Watcher) HasRawWorkload(key model.WorkloadKey) bool {
 	obj, ok := w.getRawWorkloadObject(key)
@@ -235,6 +338,9 @@ func (w *Watcher) getRawWorkloadObject(key model.WorkloadKey) (metav1.Object, bo
 	storeKey := key.Namespace + "/" + key.Name
 	switch key.Kind {
 	case model.KindDeployment:
+		if st.deployments == nil {
+			return nil, false
+		}
 		obj, exists, err := st.deployments.GetStore().GetByKey(storeKey)
 		if err != nil || !exists {
 			return nil, false
@@ -245,6 +351,9 @@ func (w *Watcher) getRawWorkloadObject(key model.WorkloadKey) (metav1.Object, bo
 		}
 		return d, true
 	case model.KindDaemonSet:
+		if st.daemonSets == nil {
+			return nil, false
+		}
 		obj, exists, err := st.daemonSets.GetStore().GetByKey(storeKey)
 		if err != nil || !exists {
 			return nil, false
@@ -255,6 +364,9 @@ func (w *Watcher) getRawWorkloadObject(key model.WorkloadKey) (metav1.Object, bo
 		}
 		return ds, true
 	case model.KindStatefulSet:
+		if st.statefulSets == nil {
+			return nil, false
+		}
 		obj, exists, err := st.statefulSets.GetStore().GetByKey(storeKey)
 		if err != nil || !exists {
 			return nil, false
@@ -269,9 +381,12 @@ func (w *Watcher) getRawWorkloadObject(key model.WorkloadKey) (metav1.Object, bo
 	}
 }
 
-func (w *Watcher) initNamespaceInformers(ctx context.Context, ns string) (*nsStores, error) {
-	makeInformer := func(resource string, objType runtime.Object) (cache.SharedIndexInformer, error) {
+func (w *Watcher) initNamespaceInformers(ctx context.Context, ns string, watchWorkloads, watchHelm bool) (*nsStores, error) {
+	makeInformer := func(resource string, objType runtime.Object, labelSelector string) (cache.SharedIndexInformer, error) {
 		rawLW := w.lwFactory(w.client, ns, resource)
+		if labelSelector != "" {
+			rawLW = withForcedLabelSelector(rawLW, labelSelector)
+		}
 		wrappedLW := w.health.WrapListerWatcher(ctx, ns, resource, rawLW)
 		inf := cache.NewSharedIndexInformer(wrappedLW, objType, w.resyncPeriod, cache.Indexers{})
 		if err := inf.SetWatchErrorHandler(w.health.WatchErrorHandler(ns, resource)); err != nil {
@@ -280,46 +395,77 @@ func (w *Watcher) initNamespaceInformers(ctx context.Context, ns string) (*nsSto
 		return inf, nil
 	}
 
-	deployInf, err := makeInformer(ResourceDeployments, &appsv1.Deployment{})
-	if err != nil {
-		return nil, err
-	}
-	dsInf, err := makeInformer(ResourceDaemonSets, &appsv1.DaemonSet{})
-	if err != nil {
-		return nil, err
-	}
-	stsInf, err := makeInformer(ResourceStatefulSets, &appsv1.StatefulSet{})
-	if err != nil {
-		return nil, err
-	}
-	rsInf, err := makeInformer(ResourceReplicaSets, &appsv1.ReplicaSet{})
-	if err != nil {
-		return nil, err
-	}
-	crInf, err := makeInformer(ResourceControllerRevisions, &appsv1.ControllerRevision{})
-	if err != nil {
-		return nil, err
-	}
-	podInf, err := makeInformer(ResourcePods, &corev1.Pod{})
-	if err != nil {
-		return nil, err
+	st := &nsStores{}
+	if watchWorkloads {
+		var err error
+		if st.deployments, err = makeInformer(ResourceDeployments, &appsv1.Deployment{}, ""); err != nil {
+			return nil, err
+		}
+		if st.daemonSets, err = makeInformer(ResourceDaemonSets, &appsv1.DaemonSet{}, ""); err != nil {
+			return nil, err
+		}
+		if st.statefulSets, err = makeInformer(ResourceStatefulSets, &appsv1.StatefulSet{}, ""); err != nil {
+			return nil, err
+		}
+		if st.replicaSets, err = makeInformer(ResourceReplicaSets, &appsv1.ReplicaSet{}, ""); err != nil {
+			return nil, err
+		}
+		if st.controllerRevisions, err = makeInformer(ResourceControllerRevisions, &appsv1.ControllerRevision{}, ""); err != nil {
+			return nil, err
+		}
+		if st.pods, err = makeInformer(ResourcePods, &corev1.Pod{}, ""); err != nil {
+			return nil, err
+		}
+		if err := w.registerWorkloadHandlers(ns, st); err != nil {
+			return nil, err
+		}
 	}
 
-	st := &nsStores{
-		deployments:         deployInf,
-		daemonSets:          dsInf,
-		statefulSets:        stsInf,
-		replicaSets:         rsInf,
-		controllerRevisions: crInf,
-		pods:                podInf,
-	}
-	if err := w.registerHandlers(ns, st); err != nil {
-		return nil, err
+	if watchHelm {
+		secInf, err := makeInformer(ResourceSecrets, &corev1.Secret{}, HelmOwnerLabelSelector)
+		if err != nil {
+			return nil, err
+		}
+		if err := secInf.SetTransform(sanitizeCachedHelmSecret); err != nil {
+			return nil, fmt.Errorf("set secret transform for %s: %w", ns, err)
+		}
+		st.secrets = secInf
+		if err := w.registerHelmHandlers(ns, st); err != nil {
+			return nil, err
+		}
 	}
 	return st, nil
 }
 
-func (w *Watcher) registerHandlers(ns string, st *nsStores) error {
+func sanitizeCachedHelmSecret(obj any) (any, error) {
+	sec, ok := obj.(*corev1.Secret)
+	if !ok || sec == nil {
+		return obj, nil
+	}
+	trimmed := &corev1.Secret{
+		TypeMeta: sec.TypeMeta,
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              sec.Name,
+			Namespace:         sec.Namespace,
+			UID:               sec.UID,
+			ResourceVersion:   sec.ResourceVersion,
+			CreationTimestamp: sec.CreationTimestamp,
+			DeletionTimestamp: sec.DeletionTimestamp,
+			Labels:            sec.Labels,
+		},
+		Type: sec.Type,
+	}
+	if sec.Type == HelmReleaseObjectType {
+		if raw, hasRelease := sec.Data[helmReleaseDataField]; hasRelease {
+			trimmed.Data = map[string][]byte{
+				helmReleaseDataField: raw,
+			}
+		}
+	}
+	return trimmed, nil
+}
+
+func (w *Watcher) registerWorkloadHandlers(ns string, st *nsStores) error {
 	if _, err := st.deployments.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    func(obj any) { w.handleWorkloadObj(ns, model.KindDeployment, obj) },
 		UpdateFunc: func(oldObj, newObj any) { w.handleWorkloadUpdate(ns, model.KindDeployment, oldObj, newObj) },
@@ -363,6 +509,120 @@ func (w *Watcher) registerHandlers(ns string, st *nsStores) error {
 		return err
 	}
 	return nil
+}
+
+func (w *Watcher) registerHelmHandlers(ns string, st *nsStores) error {
+	_, err := st.secrets.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(obj any) { w.handleSecretObj(ns, obj) },
+		UpdateFunc: func(oldObj, newObj any) { w.handleSecretUpdate(ns, oldObj, newObj) },
+		DeleteFunc: func(obj any) { w.handleSecretDelete(ns, obj) },
+	})
+	return err
+}
+
+func (w *Watcher) handleSecretObj(ns string, obj any) {
+	sec, ok := obj.(*corev1.Secret)
+	if !ok || sec == nil || sec.Type != HelmReleaseObjectType {
+		return
+	}
+	if name := w.resolveSecretReleaseName(sec); name != "" {
+		w.emitHelmRecomputed(model.HelmReleaseKey{Namespace: ns, Name: name})
+	}
+}
+
+func (w *Watcher) handleSecretDelete(ns string, obj any) {
+	if !w.readyForEvents.Load() {
+		return
+	}
+	sec, ok := unwrapDeleted(obj).(*corev1.Secret)
+	if ok && sec != nil {
+		if sec.Type != "" && sec.Type != HelmReleaseObjectType {
+			return
+		}
+		if name := w.resolveSecretReleaseName(sec); name != "" {
+			w.emitHelmRecomputed(model.HelmReleaseKey{Namespace: ns, Name: name})
+			return
+		}
+	}
+
+	var key string
+	switch tombstone := obj.(type) {
+	case cache.DeletedFinalStateUnknown:
+		key = tombstone.Key
+	case *cache.DeletedFinalStateUnknown:
+		if tombstone != nil {
+			key = tombstone.Key
+		}
+	}
+	namespace, secretName, err := cache.SplitMetaNamespaceKey(key)
+	if err == nil && (namespace == "" || namespace == ns) {
+		if name := releaseNameFromSecretName(secretName); name != "" {
+			w.emitHelmRecomputed(model.HelmReleaseKey{Namespace: ns, Name: name})
+			return
+		}
+	}
+
+	// The informer store already reflects the deletion. Reconcile only its namespace
+	// so a missing tombstone object cannot leave a stale observed release.
+	st, ok := w.stores[ns]
+	if !ok || st.secrets == nil {
+		return
+	}
+	secrets := castSlice[*corev1.Secret](st.secrets.GetStore().List())
+	releases := w.builder.BuildNamespaceHelmReleases(ns, secrets, w.clock.Now())
+	w.emitHelmEvent(HelmReleaseUpdateEvent{
+		Rescan: &HelmNamespaceRescan{Namespace: ns, Releases: releases},
+	})
+}
+
+func (w *Watcher) handleSecretUpdate(ns string, oldObj, newObj any) {
+	var names []string
+	if oldSec, ok := oldObj.(*corev1.Secret); ok && oldSec != nil && oldSec.Type == HelmReleaseObjectType {
+		if name := w.resolveSecretReleaseName(oldSec); name != "" {
+			names = append(names, name)
+		}
+	}
+	if newSec, ok := newObj.(*corev1.Secret); ok && newSec != nil && newSec.Type == HelmReleaseObjectType {
+		if name := w.resolveSecretReleaseName(newSec); name != "" && !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	for _, name := range names {
+		w.emitHelmRecomputed(model.HelmReleaseKey{Namespace: ns, Name: name})
+	}
+}
+
+func (w *Watcher) resolveSecretReleaseName(sec *corev1.Secret) string {
+	if cand := extractCandidateReleaseName(sec); cand != "" {
+		return cand
+	}
+	if decoded, ok := DecodeHelmRelease(sec, w.redactValues...); ok {
+		return decoded.Name
+	}
+	return ""
+}
+
+func (w *Watcher) emitHelmRecomputed(key model.HelmReleaseKey) {
+	if !w.readyForEvents.Load() {
+		return
+	}
+	if _, matched := w.helmMatcher.Match(key); !matched {
+		return
+	}
+	st, ok := w.stores[key.Namespace]
+	if !ok || st.secrets == nil {
+		return
+	}
+	secs := castSlice[*corev1.Secret](st.secrets.GetStore().List())
+	snap, exists := w.builder.BuildSingleHelmRelease(key, secs, w.clock.Now())
+	w.emitHelmEvent(HelmReleaseUpdateEvent{Key: key, Snapshot: snap, Exists: exists})
+}
+
+func (w *Watcher) emitHelmEvent(ev HelmReleaseUpdateEvent) {
+	select {
+	case w.helmUpdatesCh <- ev:
+	case <-w.stopChan():
+	}
 }
 
 func (w *Watcher) handleWorkloadObj(ns string, kind model.WorkloadKind, obj any) {
@@ -531,6 +791,9 @@ func (w *Watcher) rebuildRSOwnerIndex() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for ns, st := range w.stores {
+		if st.replicaSets == nil {
+			continue
+		}
 		for _, item := range st.replicaSets.GetStore().List() {
 			rs, ok := item.(*appsv1.ReplicaSet)
 			if !ok || rs == nil {
@@ -558,7 +821,7 @@ func (w *Watcher) stopChan() <-chan struct{} {
 
 func (w *Watcher) maybeCleanupRSOwner(ns string, rsUID types.UID) {
 	st, ok := w.stores[ns]
-	if !ok {
+	if !ok || st.replicaSets == nil || st.pods == nil {
 		return
 	}
 	for _, item := range st.replicaSets.GetStore().List() {
@@ -605,7 +868,7 @@ func (w *Watcher) emitRecomputed(key model.WorkloadKey) {
 
 func (w *Watcher) buildSingleWorkloadFromStores(key model.WorkloadKey, observedAt time.Time) (*model.WorkloadSnapshot, bool) {
 	st, ok := w.stores[key.Namespace]
-	if !ok {
+	if !ok || st.deployments == nil {
 		return nil, false
 	}
 	storeKey := key.Namespace + "/" + key.Name
@@ -686,14 +949,19 @@ func (w *Watcher) namespaceView(ns string) NamespaceDataView {
 	if !ok {
 		return NamespaceDataView{}
 	}
-	return NamespaceDataView{
-		Deployments:         castSlice[*appsv1.Deployment](st.deployments.GetStore().List()),
-		DaemonSets:          castSlice[*appsv1.DaemonSet](st.daemonSets.GetStore().List()),
-		StatefulSets:        castSlice[*appsv1.StatefulSet](st.statefulSets.GetStore().List()),
-		ReplicaSets:         castSlice[*appsv1.ReplicaSet](st.replicaSets.GetStore().List()),
-		ControllerRevisions: castSlice[*appsv1.ControllerRevision](st.controllerRevisions.GetStore().List()),
-		Pods:                castSlice[*corev1.Pod](st.pods.GetStore().List()),
+	var view NamespaceDataView
+	if st.deployments != nil {
+		view.Deployments = castSlice[*appsv1.Deployment](st.deployments.GetStore().List())
+		view.DaemonSets = castSlice[*appsv1.DaemonSet](st.daemonSets.GetStore().List())
+		view.StatefulSets = castSlice[*appsv1.StatefulSet](st.statefulSets.GetStore().List())
+		view.ReplicaSets = castSlice[*appsv1.ReplicaSet](st.replicaSets.GetStore().List())
+		view.ControllerRevisions = castSlice[*appsv1.ControllerRevision](st.controllerRevisions.GetStore().List())
+		view.Pods = castSlice[*corev1.Pod](st.pods.GetStore().List())
 	}
+	if st.secrets != nil {
+		view.Secrets = castSlice[*corev1.Secret](st.secrets.GetStore().List())
+	}
+	return view
 }
 
 func (w *Watcher) runAPIProbeLoop(ctx context.Context) {
@@ -794,10 +1062,60 @@ func defaultListerWatcher(client kubernetes.Interface, namespace, resource strin
 				return client.CoreV1().Pods(namespace).Watch(ctx, opts)
 			},
 		}
+	case ResourceSecrets:
+		lw = &cache.ListWatch{
+			ListWithContextFunc: func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
+				opts.LabelSelector = HelmOwnerLabelSelector
+				return client.CoreV1().Secrets(namespace).List(ctx, opts)
+			},
+			WatchFuncWithContext: func(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
+				opts.LabelSelector = HelmOwnerLabelSelector
+				return client.CoreV1().Secrets(namespace).Watch(ctx, opts)
+			},
+		}
 	default:
 		panic("unsupported resource: " + resource)
 	}
 	return cache.ToListWatcherWithWatchListSemantics(lw, client)
+}
+
+type forcedLabelSelectorLW struct {
+	delegate      cache.ListerWatcher
+	labelSelector string
+}
+
+func withForcedLabelSelector(delegate cache.ListerWatcher, selector string) cache.ListerWatcher {
+	return &forcedLabelSelectorLW{
+		delegate:      delegate,
+		labelSelector: selector,
+	}
+}
+
+func (f *forcedLabelSelectorLW) IsWatchListSemanticsUnSupported() bool {
+	if u, ok := f.delegate.(interface{ IsWatchListSemanticsUnSupported() bool }); ok {
+		return u.IsWatchListSemanticsUnSupported()
+	}
+	return true
+}
+
+func (f *forcedLabelSelectorLW) List(options metav1.ListOptions) (runtime.Object, error) {
+	options.LabelSelector = f.labelSelector
+	return f.delegate.List(options)
+}
+
+func (f *forcedLabelSelectorLW) ListWithContext(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
+	options.LabelSelector = f.labelSelector
+	return cache.ToListerWatcherWithContext(f.delegate).ListWithContext(ctx, options)
+}
+
+func (f *forcedLabelSelectorLW) Watch(options metav1.ListOptions) (watch.Interface, error) {
+	options.LabelSelector = f.labelSelector
+	return f.delegate.Watch(options)
+}
+
+func (f *forcedLabelSelectorLW) WatchWithContext(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
+	options.LabelSelector = f.labelSelector
+	return cache.ToListerWatcherWithContext(f.delegate).WatchWithContext(ctx, options)
 }
 
 func deploymentKeyFromOwnerRefs(ns string, refs []metav1.OwnerReference) (model.WorkloadKey, bool) {

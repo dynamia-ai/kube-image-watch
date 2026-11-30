@@ -9,8 +9,8 @@ metadata:
   name: kube-image-watch
   namespace: kube-image-watch
 ---
-# 按被监控命名空间授予最小只读 Role（严禁授予任何写权限或 secrets 读取权限）。
-# 如增减监控命名空间，请对应复制下方 Role + RoleBinding（推荐使用 charts/kube-image-watch 自动按 targets 渲染）。
+# 按被监控命名空间授予最小只读 Role（默认不授予 secrets 读取权限；仅对启用 helmTargets 的命名空间补充只读 secrets 权限）。
+# 如增减监控命名空间，请对应复制下方 Role + RoleBinding（推荐使用 charts/kube-image-watch 自动按 targets 与 helmTargets 渲染）。
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -96,6 +96,7 @@ data:
       staleThreshold: 90s
       notifyOnStartup: false
       notifyWorkloadLifecycle: true
+      notifyHelmLifecycle: true
       timezone: Asia/Shanghai
 
     # 如需跨 Pod 重启保留已通知基线，请将 file 设为 "/var/lib/kube-image-watch/state.json"，
@@ -139,6 +140,8 @@ data:
       - namespace: app-system
         kinds: [Deployment, StatefulSet]
         names: [model-api, web-ui, postgresql]
+
+    helmTargets: []
 ---
 # 单写者与 PVC 部署约束说明：
 # - kube-image-watch 正式运行在启用 state.file 时会对 <state.file>.lock 获取非阻塞排他 flock。

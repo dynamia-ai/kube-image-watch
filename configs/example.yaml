@@ -11,6 +11,7 @@ tracker:
   staleThreshold: 90s                  # API 不可达或任一必需资源流持续失败超过该时长，快照标为 stale，默认 90s
   notifyOnStartup: false               # 启动完成后是否发送当前版本总览卡片，默认 false
   notifyWorkloadLifecycle: true        # 目标规则下新增/删除 Workload 是否通知，默认 true
+  notifyHelmLifecycle: true            # 目标规则下新增/卸载 Helm Release 是否通知，默认 true
   timezone: Asia/Shanghai              # 卡片时间展示时区，默认 Asia/Shanghai
 
 state:
@@ -56,3 +57,16 @@ targets:
   - namespace: app-system
     kinds: [Deployment, StatefulSet]
     names: [model-api, web-ui, postgresql]
+
+# 可选；默认空数组（不监听任何 Secret）。启用后仅对所列命名空间按 owner=helm 标签监听 Helm Release 元数据，不解析 values 或 manifest。
+helmTargets:
+  - namespace: ml-system
+    releases: [gpu-stack]
+    displayName: GPU Stack
+    notifyOn: chart                    # chart（默认，比较 Chart 名称和版本，appVersion 用于展示） | revision（部署 revision 变化也触发）
+    notifyFailed: true                 # 最新 release 状态为 failed 时发送橙色警示，并展示当前仍生效的 deployed 版本
+
+  - namespace: app-system
+    excludeReleases: [debug-sandbox]
+    notifyOn: revision
+    notifyFailed: true

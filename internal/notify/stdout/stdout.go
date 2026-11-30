@@ -94,6 +94,12 @@ func (n *Notifier) SendChangePage(_ context.Context, page model.ChangePage) erro
 		return err
 	}
 	for _, it := range page.Items {
+		if it.Kind.IsHelm() && it.Helm != nil {
+			if err := writeHelmDryRunItem(n.out, it); err != nil {
+				return err
+			}
+			continue
+		}
 		oldDisp, newDisp := image.FormatDiff(it.OldSpecImage, it.OldDigests, it.NewSpecImage, it.NewDigests)
 		prefix := format.ContainerPrefix(it.IsInit, it.IsSidecarInit)
 		if _, err := fmt.Fprintf(
@@ -119,6 +125,69 @@ func (n *Notifier) SendChangePage(_ context.Context, page model.ChangePage) erro
 		}
 	}
 	return nil
+}
+
+func writeHelmDryRunItem(out io.Writer, it model.ChangeItem) error {
+	h := it.Helm
+	switch it.Kind {
+	case model.ChangeHelmReleaseAdded:
+		_, err := fmt.Fprintf(
+			out,
+			"- helm:%s | %s | %s-%s (rev %d, status=%s, appVersion=%s)\n",
+			h.Key.String(),
+			it.Kind,
+			h.NewChartName,
+			h.NewChartVersion,
+			h.NewRevision,
+			h.NewStatus,
+			h.NewAppVersion,
+		)
+		return err
+	case model.ChangeHelmReleaseRemoved:
+		_, err := fmt.Fprintf(
+			out,
+			"- helm:%s | %s | removed %s-%s (rev %d, appVersion=%s)\n",
+			h.Key.String(),
+			it.Kind,
+			h.OldChartName,
+			h.OldChartVersion,
+			h.OldRevision,
+			h.OldAppVersion,
+		)
+		return err
+	case model.ChangeHelmReleaseFailed:
+		activeText := "none"
+		if h.DeployedRevision > 0 {
+			activeText = fmt.Sprintf("%s-%s (rev %d)", h.DeployedChartName, h.DeployedChartVersion, h.DeployedRevision)
+		}
+		_, err := fmt.Fprintf(
+			out,
+			"- helm:%s | %s | failed %s-%s (rev %d) [active deployed: %s] desc=%q\n",
+			h.Key.String(),
+			it.Kind,
+			h.NewChartName,
+			h.NewChartVersion,
+			h.NewRevision,
+			activeText,
+			h.Description,
+		)
+		return err
+	default:
+		_, err := fmt.Fprintf(
+			out,
+			"- helm:%s | %s | %s-%s (rev %d) -> %s-%s (rev %d, appVersion=%s)\n",
+			h.Key.String(),
+			it.Kind,
+			h.OldChartName,
+			h.OldChartVersion,
+			h.OldRevision,
+			h.NewChartName,
+			h.NewChartVersion,
+			h.NewRevision,
+			h.NewAppVersion,
+		)
+		return err
+	}
 }
 
 // SendSnapshot prints the ClusterSnapshot JSON summary to the configured writer.

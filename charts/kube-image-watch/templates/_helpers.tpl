@@ -83,11 +83,49 @@ or via existingSecret with a non-empty feishu.secretKey).
 {{- end }}
 
 {{/*
-Collect unique, sorted target namespaces for read-only RBAC
+Collect unique, sorted workload target namespaces for read-only workload RBAC
+*/}}
+{{- define "kube-image-watch.workloadNamespaces" -}}
+{{- $namespaces := list -}}
+{{- range .Values.config.targets -}}
+  {{- if .namespace -}}
+    {{- $namespaces = append $namespaces (trim .namespace) -}}
+  {{- end -}}
+{{- end -}}
+{{- range .Values.rbac.additionalNamespaces -}}
+  {{- if . -}}
+    {{- $namespaces = append $namespaces (trim .) -}}
+  {{- end -}}
+{{- end -}}
+{{- $namespaces = $namespaces | uniq | sortAlpha -}}
+{{- join "\n" $namespaces -}}
+{{- end }}
+
+{{/*
+Collect unique, sorted Helm target namespaces for read-only Helm release Secret RBAC
+*/}}
+{{- define "kube-image-watch.helmNamespaces" -}}
+{{- $namespaces := list -}}
+{{- range .Values.config.helmTargets -}}
+  {{- if .namespace -}}
+    {{- $namespaces = append $namespaces (trim .namespace) -}}
+  {{- end -}}
+{{- end -}}
+{{- $namespaces = $namespaces | uniq | sortAlpha -}}
+{{- join "\n" $namespaces -}}
+{{- end }}
+
+{{/*
+Collect unique, sorted union of all watched namespaces (workloads + Helm releases)
 */}}
 {{- define "kube-image-watch.targetNamespaces" -}}
 {{- $namespaces := list -}}
 {{- range .Values.config.targets -}}
+  {{- if .namespace -}}
+    {{- $namespaces = append $namespaces (trim .namespace) -}}
+  {{- end -}}
+{{- end -}}
+{{- range .Values.config.helmTargets -}}
   {{- if .namespace -}}
     {{- $namespaces = append $namespaces (trim .namespace) -}}
   {{- end -}}

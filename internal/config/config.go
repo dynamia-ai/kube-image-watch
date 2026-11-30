@@ -22,14 +22,15 @@ import (
 
 // Config represents the top-level YAML configuration of kube-image-watch.
 type Config struct {
-	Cluster  ClusterConfig  `yaml:"cluster"`
-	Tracker  TrackerConfig  `yaml:"tracker"`
-	State    StateConfig    `yaml:"state"`
-	Summary  SummaryConfig  `yaml:"summary"`
-	Server   ServerConfig   `yaml:"server"`
-	Log      LogConfig      `yaml:"log"`
-	Notifier NotifierConfig `yaml:"notifier"`
-	Targets  []TargetRule   `yaml:"targets"`
+	Cluster     ClusterConfig    `yaml:"cluster"`
+	Tracker     TrackerConfig    `yaml:"tracker"`
+	State       StateConfig      `yaml:"state"`
+	Summary     SummaryConfig    `yaml:"summary"`
+	Server      ServerConfig     `yaml:"server"`
+	Log         LogConfig        `yaml:"log"`
+	Notifier    NotifierConfig   `yaml:"notifier"`
+	Targets     []TargetRule     `yaml:"targets"`
+	HelmTargets []HelmTargetRule `yaml:"helmTargets"`
 }
 
 // ClusterConfig configures target Kubernetes cluster connection and identity.
@@ -48,7 +49,13 @@ type TrackerConfig struct {
 	StaleThreshold          time.Duration `yaml:"staleThreshold"`
 	NotifyOnStartup         bool          `yaml:"notifyOnStartup"`
 	NotifyWorkloadLifecycle bool          `yaml:"notifyWorkloadLifecycle"`
+	NotifyHelmLifecycle     *bool         `yaml:"notifyHelmLifecycle"`
 	Timezone                string        `yaml:"timezone"`
+}
+
+// NotifyHelmLifecycleEnabled returns whether Helm release add/uninstall notifications are enabled (true by default).
+func (t TrackerConfig) NotifyHelmLifecycleEnabled() bool {
+	return t.NotifyHelmLifecycle == nil || *t.NotifyHelmLifecycle
 }
 
 // StateConfig configures optional baseline state persistence.
@@ -110,10 +117,37 @@ type TargetRule struct {
 	DisplayName           string               `yaml:"displayName"`
 }
 
+// HelmNotifyOn controls whether upgrades notify on chart name or version changes, or on every deployed revision.
+type HelmNotifyOn string
+
+const (
+	HelmNotifyOnChart    HelmNotifyOn = "chart"
+	HelmNotifyOnRevision HelmNotifyOn = "revision"
+)
+
+// HelmTargetRule defines a namespace-scoped Helm release selection rule (First-Match-Wins).
+type HelmTargetRule struct {
+	Namespace       string       `yaml:"namespace"`
+	Releases        []string     `yaml:"releases"`
+	ExcludeReleases []string     `yaml:"excludeReleases"`
+	DisplayName     string       `yaml:"displayName"`
+	NotifyOn        HelmNotifyOn `yaml:"notifyOn"`
+	NotifyFailed    *bool        `yaml:"notifyFailed"`
+}
+
+// NotifyFailedEnabled returns whether failed latest Helm revisions trigger orange warning notifications (true by default).
+func (r HelmTargetRule) NotifyFailedEnabled() bool {
+	return r.NotifyFailed == nil || *r.NotifyFailed
+}
+
 // ValidateOptions controls mode-dependent validation rules.
 type ValidateOptions struct {
 	RequireNotifier bool
 	LookupEnv       func(key string) (string, bool)
+}
+
+func boolPtr(v bool) *bool {
+	return &v
 }
 
 // DefaultConfig returns a Config initialized with documented defaults.
@@ -127,6 +161,7 @@ func DefaultConfig() Config {
 			StaleThreshold:          90 * time.Second,
 			NotifyOnStartup:         false,
 			NotifyWorkloadLifecycle: true,
+			NotifyHelmLifecycle:     boolPtr(true),
 			Timezone:                "Asia/Shanghai",
 		},
 		Server: ServerConfig{
@@ -197,13 +232,21 @@ func (c *Config) Validate(opts ValidateOptions) error {
 		return errors.New("cluster.name is required")
 	}
 
-	if len(c.Targets) == 0 {
-		return errors.New("at least one target rule in targets is required")
+	if len(c.Targets) == 0 && len(c.HelmTargets) == 0 {
+		return errors.New("at least one target rule in targets or helmTargets is required")
 	}
 	for i := range c.Targets {
 		if err := validateAndNormalizeRule(&c.Targets[i], i); err != nil {
 			return err
 		}
+	}
+	for i := range c.HelmTargets {
+		if err := validateAndNormalizeHelmRule(&c.HelmTargets[i], i); err != nil {
+			return err
+		}
+	}
+	if c.Tracker.NotifyHelmLifecycle == nil {
+		c.Tracker.NotifyHelmLifecycle = boolPtr(true)
 	}
 
 	if c.Tracker.DebounceWindow < 0 {
@@ -370,6 +413,45 @@ func validateAndNormalizeRule(rule *TargetRule, idx int) error {
 	return nil
 }
 
+func validateAndNormalizeHelmRule(rule *HelmTargetRule, idx int) error {
+	rule.Namespace = strings.TrimSpace(rule.Namespace)
+	if rule.Namespace == "" {
+		return fmt.Errorf("helmTargets[%d].namespace is required", idx)
+	}
+	for rIdx := range rule.Releases {
+		rule.Releases[rIdx] = strings.TrimSpace(rule.Releases[rIdx])
+		if rule.Releases[rIdx] == "" {
+			return fmt.Errorf("helmTargets[%d].releases[%d] must not be empty", idx, rIdx)
+		}
+	}
+	for eIdx := range rule.ExcludeReleases {
+		rule.ExcludeReleases[eIdx] = strings.TrimSpace(rule.ExcludeReleases[eIdx])
+		if rule.ExcludeReleases[eIdx] == "" {
+			return fmt.Errorf("helmTargets[%d].excludeReleases[%d] must not be empty", idx, eIdx)
+		}
+	}
+
+	notifyOn := HelmNotifyOn(strings.TrimSpace(string(rule.NotifyOn)))
+	switch notifyOn {
+	case "":
+		rule.NotifyOn = HelmNotifyOnChart
+	case HelmNotifyOnChart, HelmNotifyOnRevision:
+		rule.NotifyOn = notifyOn
+	default:
+		return fmt.Errorf("helmTargets[%d].notifyOn %q is invalid: must be chart or revision", idx, rule.NotifyOn)
+	}
+
+	if rule.NotifyFailed == nil {
+		rule.NotifyFailed = boolPtr(true)
+	}
+
+	rule.DisplayName = strings.TrimSpace(rule.DisplayName)
+	if rule.DisplayName != "" && len(rule.Releases) != 1 {
+		return fmt.Errorf("helmTargets[%d].displayName is only allowed when len(releases) == 1", idx)
+	}
+	return nil
+}
+
 // ParseDailyAt parses an HH:MM 24-hour clock string.
 func ParseDailyAt(val string) (int, int, error) {
 	t, err := time.Parse("15:04", val)
@@ -399,7 +481,20 @@ type canonicalRule struct {
 	IncludeInitContainers bool     `json:"includeInitContainers,omitempty"`
 }
 
-// TargetsFingerprint returns a deterministic SHA-256 fingerprint of normalized target selection rules.
+type canonicalHelmRule struct {
+	Namespace       string   `json:"namespace"`
+	Releases        []string `json:"releases,omitempty"`
+	ExcludeReleases []string `json:"excludeReleases,omitempty"`
+	NotifyOn        string   `json:"notifyOn"`
+	NotifyFailed    bool     `json:"notifyFailed"`
+}
+
+type canonicalFingerprintPayload struct {
+	Targets     []canonicalRule     `json:"targets,omitempty"`
+	HelmTargets []canonicalHelmRule `json:"helmTargets,omitempty"`
+}
+
+// TargetsFingerprint returns a deterministic SHA-256 fingerprint of normalized target and helmTarget selection rules.
 func (c *Config) TargetsFingerprint() string {
 	normalized := make([]canonicalRule, 0, len(c.Targets))
 	for _, r := range c.Targets {
@@ -439,7 +534,31 @@ func (c *Config) TargetsFingerprint() string {
 		})
 	}
 
-	payload, err := json.Marshal(normalized)
+	normalizedHelm := make([]canonicalHelmRule, 0, len(c.HelmTargets))
+	for _, r := range c.HelmTargets {
+		notifyOn := strings.TrimSpace(string(r.NotifyOn))
+		if notifyOn == "" {
+			notifyOn = string(HelmNotifyOnChart)
+		}
+		normalizedHelm = append(normalizedHelm, canonicalHelmRule{
+			Namespace:       strings.TrimSpace(r.Namespace),
+			Releases:        model.SortedUniqueStrings(r.Releases),
+			ExcludeReleases: model.SortedUniqueStrings(r.ExcludeReleases),
+			NotifyOn:        notifyOn,
+			NotifyFailed:    r.NotifyFailedEnabled(),
+		})
+	}
+
+	var payload []byte
+	var err error
+	if len(normalizedHelm) == 0 {
+		payload, err = json.Marshal(normalized)
+	} else {
+		payload, err = json.Marshal(canonicalFingerprintPayload{
+			Targets:     normalized,
+			HelmTargets: normalizedHelm,
+		})
+	}
 	if err != nil {
 		return ""
 	}

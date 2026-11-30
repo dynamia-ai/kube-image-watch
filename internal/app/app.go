@@ -119,6 +119,16 @@ func RunWatch(ctx context.Context, cfg *config.Config, opts WatchOptions) error 
 	if err != nil {
 		return err
 	}
+	helmMatcher, err := matcher.NewHelmMatcher(cfg.HelmTargets)
+	if err != nil {
+		return err
+	}
+	redactVals := []string{
+		cfg.Notifier.Feishu.ResolvedSecret,
+		cfg.Notifier.Feishu.Secret,
+		cfg.Notifier.Feishu.ResolvedWebhookURL,
+		cfg.Notifier.Feishu.WebhookURL,
+	}
 
 	var store state.Store
 	switch {
@@ -150,11 +160,13 @@ func RunWatch(ctx context.Context, cfg *config.Config, opts WatchOptions) error 
 	}
 
 	watcher, err := kube.NewWatcher(kube.WatcherOptions{
-		Client:     client,
-		Matcher:    targetMatcher,
-		TrackerCfg: cfg.Tracker,
-		Clock:      clock,
-		Logger:     logger,
+		Client:       client,
+		Matcher:      targetMatcher,
+		HelmMatcher:  helmMatcher,
+		RedactValues: redactVals,
+		TrackerCfg:   cfg.Tracker,
+		Clock:        clock,
+		Logger:       logger,
 	})
 	if err != nil {
 		return err
@@ -166,6 +178,7 @@ func RunWatch(ctx context.Context, cfg *config.Config, opts WatchOptions) error 
 		TrackerCfg:         cfg.Tracker,
 		MaxPagesPerFlush:   cfg.Notifier.Feishu.MaxChangePagesPerFlush,
 		Matcher:            targetMatcher,
+		HelmMatcher:        helmMatcher,
 		Source:             watcher,
 		Notifier:           notif,
 		StateStore:         store,
@@ -200,6 +213,7 @@ func RunWatch(ctx context.Context, cfg *config.Config, opts WatchOptions) error 
 		"context", clusterID.Context,
 		"apiServer", clusterID.APIServer,
 		"namespaces", targetMatcher.Namespaces(),
+		"helmNamespaces", helmMatcher.Namespaces(),
 		"dryRun", opts.DryRun,
 		"notifier", notif.Name(),
 	)
@@ -263,16 +277,28 @@ func RunSnapshot(ctx context.Context, cfg *config.Config, sendNotify bool, clock
 	if err != nil {
 		return model.ClusterSnapshot{}, err
 	}
+	helmMatcher, err := matcher.NewHelmMatcher(cfg.HelmTargets)
+	if err != nil {
+		return model.ClusterSnapshot{}, err
+	}
+	redactVals := []string{
+		cfg.Notifier.Feishu.ResolvedSecret,
+		cfg.Notifier.Feishu.Secret,
+		cfg.Notifier.Feishu.ResolvedWebhookURL,
+		cfg.Notifier.Feishu.WebhookURL,
+	}
 
 	watchCtx, cancelWatch := context.WithCancel(ctx)
 	defer cancelWatch()
 
 	watcher, err := kube.NewWatcher(kube.WatcherOptions{
-		Client:     client,
-		Matcher:    targetMatcher,
-		TrackerCfg: cfg.Tracker,
-		Clock:      clock,
-		Logger:     logger,
+		Client:       client,
+		Matcher:      targetMatcher,
+		HelmMatcher:  helmMatcher,
+		RedactValues: redactVals,
+		TrackerCfg:   cfg.Tracker,
+		Clock:        clock,
+		Logger:       logger,
 	})
 	if err != nil {
 		return model.ClusterSnapshot{}, err
@@ -284,6 +310,7 @@ func RunSnapshot(ctx context.Context, cfg *config.Config, sendNotify bool, clock
 
 	now := clock.Now()
 	workloads := watcher.ListMatchedWorkloads(now)
+	helmReleases := watcher.ListMatchedHelmReleases(now)
 	hs := watcher.HealthSnapshot(now)
 	cancelWatch()
 
@@ -298,6 +325,7 @@ func RunSnapshot(ctx context.Context, cfg *config.Config, sendNotify bool, clock
 		GeneratedAt:       now,
 		NotifierHealth:    nh,
 		Workloads:         workloads,
+		HelmReleases:      helmReleases,
 	}
 
 	if !sendNotify {

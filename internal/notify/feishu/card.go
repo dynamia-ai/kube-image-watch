@@ -20,6 +20,13 @@ const (
 	placeholderTimestamp = "99999999999"
 	placeholderSign      = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 	maxRetryFooterBudget = 9999
+
+	cardTagMarkdown    = "markdown"
+	cardTagHR          = "hr"
+	cardTemplateOrange = "orange"
+	cardTemplateBlue   = "blue"
+	cardTemplateGreen  = "green"
+	cardTemplateGrey   = "grey"
 )
 
 // WebhookEnvelope is the Feishu Custom Bot v2 top-level HTTP request body.
@@ -215,13 +222,27 @@ func fitSingleChangeItem(item model.ChangeItem, batch model.ChangeBatch, titlePr
 		}
 	}
 
-	// Step 3: Last-resort visual string truncation for pathological multi-kilobyte image strings.
-	for _, maxStr := range []int{2048, 1024, 512, 256} {
+	// Step 3: Last-resort visual string truncation for pathological multi-kilobyte image or Helm strings.
+	for _, maxStr := range []int{2048, 1024, 512, 256, 128} {
 		if len(cand.OldSpecImage) > maxStr {
 			cand.OldSpecImage = truncateUTF8ToBytes(cand.OldSpecImage, maxStr) + "..."
 		}
 		if len(cand.NewSpecImage) > maxStr {
 			cand.NewSpecImage = truncateUTF8ToBytes(cand.NewSpecImage, maxStr) + "..."
+		}
+		if cand.Helm != nil {
+			hCopy := *cand.Helm
+			hCopy.OldChartName = truncateWithEllipsis(hCopy.OldChartName, maxStr)
+			hCopy.OldChartVersion = truncateWithEllipsis(hCopy.OldChartVersion, maxStr)
+			hCopy.OldAppVersion = truncateWithEllipsis(hCopy.OldAppVersion, maxStr)
+			hCopy.NewChartName = truncateWithEllipsis(hCopy.NewChartName, maxStr)
+			hCopy.NewChartVersion = truncateWithEllipsis(hCopy.NewChartVersion, maxStr)
+			hCopy.NewAppVersion = truncateWithEllipsis(hCopy.NewAppVersion, maxStr)
+			hCopy.DeployedChartName = truncateWithEllipsis(hCopy.DeployedChartName, maxStr)
+			hCopy.DeployedChartVersion = truncateWithEllipsis(hCopy.DeployedChartVersion, maxStr)
+			hCopy.DeployedAppVersion = truncateWithEllipsis(hCopy.DeployedAppVersion, maxStr)
+			hCopy.Description = truncateWithEllipsis(hCopy.Description, maxStr)
+			cand.Helm = &hCopy
 		}
 		sz, err = measureChangePageBytes(makeProbeChangePage(batch, []model.ChangeItem{cand}), titlePrefix)
 		if err != nil || sz <= MaxPayloadBytes {
@@ -231,36 +252,88 @@ func fitSingleChangeItem(item model.ChangeItem, batch model.ChangeBatch, titlePr
 	return cand, nil
 }
 
+func truncateWithEllipsis(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	return truncateUTF8ToBytes(s, maxBytes) + "..."
+}
+
 // RenderChangeCard renders a ChangePage as a CardV2 structure.
 func RenderChangeCard(page model.ChangePage, titlePrefix string) CardV2 {
 	loc := format.LoadLocationOrUTC(page.Timezone)
 	tmpl := selectChangeTemplate(page.Items)
 
-	title := fmt.Sprintf("[%s] K8s 镜像变更通知", page.ClusterName)
+	hasWorkloads := false
+	hasHelm := false
+	for _, it := range page.Items {
+		if it.Kind.IsHelm() {
+			hasHelm = true
+		} else {
+			hasWorkloads = true
+		}
+	}
+
+	var title string
+	switch {
+	case hasWorkloads && hasHelm:
+		title = fmt.Sprintf("[%s] K8s 镜像与 Helm 变更通知", page.ClusterName)
+	case hasHelm:
+		title = fmt.Sprintf("[%s] Helm Release 变更通知", page.ClusterName)
+	default:
+		title = fmt.Sprintf("[%s] K8s 镜像变更通知", page.ClusterName)
+	}
 	if page.TotalPages > 1 {
 		title = fmt.Sprintf("%s (%d/%d)", title, page.PageIndex, page.TotalPages)
 	}
 	title = applyTitlePrefix(titlePrefix, title)
 
+	mixedSections := hasWorkloads && hasHelm
 	var elements []CardElement
 	var lastWorkload model.WorkloadKey
+	hasPrevItem := false
 	hasPrevWorkload := false
+	printedWorkloadGroup := false
+	printedHelmGroup := false
 
 	for _, item := range page.Items {
+		if item.Kind.IsHelm() {
+			if hasPrevItem {
+				elements = append(elements, CardElement{Tag: cardTagHR})
+			}
+			md := renderHelmChangeItemMarkdown(item)
+			if mixedSections && !printedHelmGroup {
+				md = "**⎈ Helm Release 变更**\n" + md
+				printedHelmGroup = true
+			}
+			elements = append(elements, CardElement{
+				Tag:     cardTagMarkdown,
+				Content: md,
+			})
+			hasPrevItem = true
+			hasPrevWorkload = false
+			continue
+		}
+
 		sameWorkload := hasPrevWorkload && item.Workload.Key == lastWorkload
-		if hasPrevWorkload && !sameWorkload {
-			elements = append(elements, CardElement{Tag: "hr"})
+		if hasPrevItem && !sameWorkload {
+			elements = append(elements, CardElement{Tag: cardTagHR})
 		}
 		md := renderChangeItemMarkdown(item, !sameWorkload)
+		if mixedSections && !printedWorkloadGroup {
+			md = "**📦 工作负载镜像变更**\n" + md
+			printedWorkloadGroup = true
+		}
 		elements = append(elements, CardElement{
-			Tag:     "markdown",
+			Tag:     cardTagMarkdown,
 			Content: md,
 		})
 		lastWorkload = item.Workload.Key
+		hasPrevItem = true
 		hasPrevWorkload = true
 	}
 
-	elements = append(elements, CardElement{Tag: "hr"})
+	elements = append(elements, CardElement{Tag: cardTagHR})
 	footer := fmt.Sprintf(
 		"集群：`%s` · 时间：`%s` · 页码：`%d/%d` · Batch：`%s`",
 		page.ClusterName,
@@ -276,7 +349,7 @@ func RenderChangeCard(page model.ChangePage, titlePrefix string) CardV2 {
 		footer += formatChangeContinuationNotice(max(1, page.TotalPages), max(page.TotalPages, page.FullTotalPages))
 	}
 	elements = append(elements, CardElement{
-		Tag:     "markdown",
+		Tag:     cardTagMarkdown,
 		Content: footer,
 	})
 
@@ -323,11 +396,23 @@ func BuildSummaryCards(snapshot model.ClusterSnapshot, timezone, titlePrefix str
 			len(snapshot.UnhealthyStreams),
 		))
 	}
-	if len(snapshot.Workloads) == 0 {
+	if len(snapshot.Workloads) == 0 && len(snapshot.HelmReleases) == 0 {
 		sections = append(sections, "当前未匹配到任何监控目标 Workload。")
 	}
-	for _, w := range snapshot.Workloads {
-		sections = append(sections, renderWorkloadSummaryMarkdown(w))
+	mixedSummary := len(snapshot.Workloads) > 0 && len(snapshot.HelmReleases) > 0
+	for i, w := range snapshot.Workloads {
+		md := renderWorkloadSummaryMarkdown(w)
+		if mixedSummary && i == 0 {
+			md = "**📦 工作负载镜像总览**\n" + md
+		}
+		sections = append(sections, md)
+	}
+	for i, hr := range snapshot.HelmReleases {
+		md := renderHelmSummaryMarkdown(hr)
+		if mixedSummary && i == 0 {
+			md = "**⎈ Helm Releases 总览**\n" + md
+		}
+		sections = append(sections, md)
 	}
 
 	omissionReserve := formatSummaryOmissionNotice(9999, max(999, maxPages))
@@ -406,19 +491,35 @@ func buildSummaryCardFromSections(
 	sections []string,
 	extraNotice string,
 ) CardV2 {
-	tmpl := "blue"
+	tmpl := cardTemplateBlue
 	if snapshot.SyncStatus == model.SyncStatusStale {
-		tmpl = "orange"
+		tmpl = cardTemplateOrange
 	} else {
 		for _, w := range snapshot.Workloads {
 			if w.UpdatedReadyReplicas < w.TargetDesiredReplicas || w.TargetRevisionState == model.TargetRevisionPending {
-				tmpl = "orange"
+				tmpl = cardTemplateOrange
 				break
+			}
+		}
+		if tmpl != cardTemplateOrange {
+			for _, hr := range snapshot.HelmReleases {
+				if hr.LatestStatus == model.HelmStatusFailed || hr.PendingRevision > 0 {
+					tmpl = cardTemplateOrange
+					break
+				}
 			}
 		}
 	}
 
-	title := fmt.Sprintf("[%s] K8s 镜像版本总览", snapshot.ClusterName)
+	var title string
+	switch {
+	case len(snapshot.Workloads) > 0 && len(snapshot.HelmReleases) > 0:
+		title = fmt.Sprintf("[%s] K8s 镜像与 Helm 版本总览", snapshot.ClusterName)
+	case len(snapshot.HelmReleases) > 0:
+		title = fmt.Sprintf("[%s] Helm Release 版本总览", snapshot.ClusterName)
+	default:
+		title = fmt.Sprintf("[%s] K8s 镜像版本总览", snapshot.ClusterName)
+	}
 	if totalPages > 1 {
 		title = fmt.Sprintf("%s (%d/%d)", title, pageIdx, totalPages)
 	}
@@ -427,9 +528,9 @@ func buildSummaryCardFromSections(
 	elements := make([]CardElement, 0, len(sections)*2+2)
 	for i, sec := range sections {
 		if i > 0 {
-			elements = append(elements, CardElement{Tag: "hr"})
+			elements = append(elements, CardElement{Tag: cardTagHR})
 		}
-		elements = append(elements, CardElement{Tag: "markdown", Content: sec})
+		elements = append(elements, CardElement{Tag: cardTagMarkdown, Content: sec})
 	}
 	footer := fmt.Sprintf(
 		"集群：`%s` · 状态：`%s` · 时间：`%s` · 页码：`%d/%d`%s",
@@ -441,8 +542,8 @@ func buildSummaryCardFromSections(
 		extraNotice,
 	)
 	elements = append(elements,
-		CardElement{Tag: "hr"},
-		CardElement{Tag: "markdown", Content: footer},
+		CardElement{Tag: cardTagHR},
+		CardElement{Tag: cardTagMarkdown, Content: footer},
 	)
 
 	return CardV2{
@@ -484,13 +585,26 @@ func measureChangePageBytes(page model.ChangePage, titlePrefix string) (int, err
 
 func selectChangeTemplate(items []model.ChangeItem) string {
 	if len(items) == 0 {
-		return "blue"
+		return cardTemplateBlue
 	}
 	allAdded := true
 	allRemoved := true
 	hasOrange := false
 
 	for _, it := range items {
+		if it.Kind.IsHelm() {
+			if it.Kind != model.ChangeHelmReleaseAdded {
+				allAdded = false
+			}
+			if it.Kind != model.ChangeHelmReleaseRemoved {
+				allRemoved = false
+			}
+			if it.Kind == model.ChangeHelmReleaseFailed || (it.Helm != nil && it.Helm.NewStatus == model.HelmStatusFailed) {
+				hasOrange = true
+			}
+			continue
+		}
+
 		if it.Kind != model.ChangeWorkloadAdded {
 			allAdded = false
 		}
@@ -512,13 +626,13 @@ func selectChangeTemplate(items []model.ChangeItem) string {
 
 	switch {
 	case hasOrange:
-		return "orange"
+		return cardTemplateOrange
 	case allAdded:
-		return "green"
+		return cardTemplateGreen
 	case allRemoved:
-		return "grey"
+		return cardTemplateGrey
 	default:
-		return "blue"
+		return cardTemplateBlue
 	}
 }
 
@@ -625,6 +739,179 @@ func renderWorkloadSummaryMarkdown(w model.WorkloadSnapshot) string {
 		for _, rg := range c.RuntimeGroups {
 			fmt.Fprintf(&b, "  - %s\n", format.RuntimeGroup(rg, c.IsInit && !c.IsSidecarInit, format.RuntimeGroupStyle{Markdown: true}))
 		}
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func formatChartVersion(chartName, chartVersion string) string {
+	switch {
+	case chartName != "" && chartVersion != "":
+		return chartName + "-" + chartVersion
+	case chartName != "":
+		return chartName
+	case chartVersion != "":
+		return chartVersion
+	default:
+		return "unknown"
+	}
+}
+
+func helmChangeLabel(item model.ChangeItem) string {
+	if item.Helm != nil && item.Helm.Recovered {
+		return "发布已恢复"
+	}
+	switch item.Kind {
+	case model.ChangeHelmReleaseAdded:
+		return "新增 Release"
+	case model.ChangeHelmReleaseRemoved:
+		return "已卸载"
+	case model.ChangeHelmReleaseFailed:
+		return "发布失败"
+	case model.ChangeHelmChartUpdated:
+		return "Chart 版本更新"
+	case model.ChangeHelmRevisionUpdated:
+		return "Revision 更新"
+	default:
+		return "版本变更"
+	}
+}
+
+func renderHelmChangeItemMarkdown(item model.ChangeItem) string {
+	if item.Helm == nil {
+		return "- Helm Release 变更"
+	}
+	h := item.Helm
+	heading := helmChangeLabel(item)
+	title := fmt.Sprintf("`%s`", h.Key.String())
+	if h.DisplayName != "" {
+		title = fmt.Sprintf("%s (`%s`)", h.DisplayName, h.Key.String())
+	}
+
+	var b strings.Builder
+	switch item.Kind {
+	case model.ChangeHelmReleaseAdded:
+		fmt.Fprintf(&b, "**Helm Release · %s** · %s\n", title, heading)
+		fmt.Fprintf(
+			&b,
+			"- 当前版本：**`%s (rev %d)`**（状态：`%s`",
+			formatChartVersion(h.NewChartName, h.NewChartVersion),
+			h.NewRevision,
+			h.NewStatus,
+		)
+		if h.NewAppVersion != "" {
+			fmt.Fprintf(&b, "，AppVersion：`%s`", h.NewAppVersion)
+		}
+		b.WriteString("）\n")
+		if h.Description != "" {
+			fmt.Fprintf(&b, "- 说明：`%s`\n", h.Description)
+		}
+
+	case model.ChangeHelmReleaseRemoved:
+		fmt.Fprintf(&b, "**Helm Release · %s** · %s\n", title, heading)
+		fmt.Fprintf(
+			&b,
+			"- 卸载前版本：`%s (rev %d)`",
+			formatChartVersion(h.OldChartName, h.OldChartVersion),
+			h.OldRevision,
+		)
+		if h.OldAppVersion != "" {
+			fmt.Fprintf(&b, "（AppVersion：`%s`）", h.OldAppVersion)
+		}
+
+	case model.ChangeHelmReleaseFailed:
+		fmt.Fprintf(&b, "**Helm Release · %s** · ⚠️ %s\n", title, heading)
+		fmt.Fprintf(
+			&b,
+			"- 失败尝试：**`%s (rev %d, status=%s)`**",
+			formatChartVersion(h.NewChartName, h.NewChartVersion),
+			h.NewRevision,
+			h.NewStatus,
+		)
+		if h.NewAppVersion != "" {
+			fmt.Fprintf(&b, "（AppVersion：`%s`）", h.NewAppVersion)
+		}
+		b.WriteString("\n")
+		if h.DeployedRevision > 0 {
+			fmt.Fprintf(
+				&b,
+				"- 当前生效版本：`%s (rev %d, status=deployed)`",
+				formatChartVersion(h.DeployedChartName, h.DeployedChartVersion),
+				h.DeployedRevision,
+			)
+			if h.DeployedAppVersion != "" {
+				fmt.Fprintf(&b, "（AppVersion：`%s`）", h.DeployedAppVersion)
+			}
+			b.WriteString("\n")
+		} else {
+			b.WriteString("- 当前生效版本：无已成功部署版本\n")
+		}
+		if h.Description != "" {
+			fmt.Fprintf(&b, "- 失败说明：`%s`\n", h.Description)
+		}
+
+	default:
+		fmt.Fprintf(&b, "**Helm Release · %s** · %s\n", title, heading)
+		oldRef := "<无>"
+		if h.OldRevision > 0 || h.OldChartName != "" || h.OldChartVersion != "" {
+			oldRef = fmt.Sprintf("%s (rev %d)", formatChartVersion(h.OldChartName, h.OldChartVersion), h.OldRevision)
+		}
+		newRef := fmt.Sprintf("%s (rev %d)", formatChartVersion(h.NewChartName, h.NewChartVersion), h.NewRevision)
+		fmt.Fprintf(&b, "- 版本变更：`%s` → **`%s`**（状态：`%s`", oldRef, newRef, h.NewStatus)
+		switch {
+		case h.OldAppVersion != "" && h.NewAppVersion != "" && h.OldAppVersion != h.NewAppVersion:
+			fmt.Fprintf(&b, "，AppVersion：`%s` → `%s`", h.OldAppVersion, h.NewAppVersion)
+		case h.NewAppVersion != "":
+			fmt.Fprintf(&b, "，AppVersion：`%s`", h.NewAppVersion)
+		}
+		b.WriteString("）\n")
+		if h.Description != "" {
+			fmt.Fprintf(&b, "- 说明：`%s`\n", h.Description)
+		}
+	}
+
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func renderHelmSummaryMarkdown(hr model.HelmReleaseSnapshot) string {
+	title := hr.Key.String()
+	if hr.DisplayName != "" {
+		title = fmt.Sprintf("%s (`%s`)", hr.DisplayName, hr.Key.String())
+	}
+
+	var b strings.Builder
+	if hr.LatestRevision == 0 && hr.PendingRevision > 0 {
+		fmt.Fprintf(&b, "**Helm · %s**（进行中：`rev %d %s`）", title, hr.PendingRevision, hr.PendingStatus)
+		return b.String()
+	}
+
+	chartStr := formatChartVersion(hr.LatestChartName, hr.LatestChartVersion)
+	fmt.Fprintf(&b, "**Helm · %s**（最新：`rev %d · %s`）\n", title, hr.LatestRevision, hr.LatestStatus)
+	fmt.Fprintf(&b, "- Chart：`%s`", chartStr)
+	if hr.LatestAppVersion != "" {
+		fmt.Fprintf(&b, " · AppVersion：`%s`", hr.LatestAppVersion)
+	}
+	b.WriteString("\n")
+	if hr.LatestStatus == "failed" {
+		if hr.DeployedRevision > 0 {
+			fmt.Fprintf(
+				&b,
+				"- 当前生效版本：`%s (rev %d, deployed)`",
+				formatChartVersion(hr.DeployedChartName, hr.DeployedChartVersion),
+				hr.DeployedRevision,
+			)
+			if hr.DeployedAppVersion != "" {
+				fmt.Fprintf(&b, " · AppVersion：`%s`", hr.DeployedAppVersion)
+			}
+			b.WriteString("\n")
+		} else {
+			b.WriteString("- 当前生效版本：无已成功部署版本\n")
+		}
+	}
+	if hr.PendingRevision > 0 {
+		fmt.Fprintf(&b, "- 进行中操作：`rev %d (%s)`\n", hr.PendingRevision, hr.PendingStatus)
+	}
+	if hr.LatestDescription != "" {
+		fmt.Fprintf(&b, "- 说明：`%s`\n", hr.LatestDescription)
 	}
 	return strings.TrimRight(b.String(), "\n")
 }

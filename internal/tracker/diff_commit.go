@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/dynamia-ai/kube-image-watch/internal/config"
 	"github.com/dynamia-ai/kube-image-watch/internal/matcher"
 	"github.com/dynamia-ai/kube-image-watch/internal/model"
 	"github.com/dynamia-ai/kube-image-watch/internal/notify"
@@ -140,7 +141,12 @@ func (c *Coordinator) onFlushTimer(ctx context.Context) {
 func (c *Coordinator) dispatchPage(ctx context.Context, page model.ChangePage) {
 	c.inFlight = true
 	clear(c.inFlightTargets)
+	clear(c.inFlightHelmTargets)
 	for _, entry := range page.CommitPlan.Entries {
+		if entry.Helm != nil {
+			c.inFlightHelmTargets[entry.Helm.Key] = struct{}{}
+			continue
+		}
 		c.inFlightTargets[inFlightTarget{
 			workload:     entry.Workload,
 			hasContainer: entry.HasContainer,
@@ -161,6 +167,7 @@ func (c *Coordinator) dispatchPage(ctx context.Context, page model.ChangePage) {
 func (c *Coordinator) handlePageSendResult(ctx context.Context, res pageSendResult) {
 	c.inFlight = false
 	clear(c.inFlightTargets)
+	clear(c.inFlightHelmTargets)
 
 	outcome := notify.ClassifyError(res.err)
 	switch outcome {
@@ -265,7 +272,26 @@ func (c *Coordinator) isTargetLockedInFlight(wk model.WorkloadKey, ck model.Cont
 	}
 	if c.pendingUncertainPage != nil {
 		for _, entry := range c.pendingUncertainPage.CommitPlan.Entries {
-			if entry.Workload == wk && (!entry.HasContainer || entry.Container == ck) {
+			if entry.Helm == nil && entry.Workload == wk && (!entry.HasContainer || entry.Container == ck) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *Coordinator) isHelmLockedInFlight(hk model.HelmReleaseKey) bool {
+	if !c.inFlight && c.pendingUncertainPage == nil {
+		return false
+	}
+	if c.inFlight {
+		if _, locked := c.inFlightHelmTargets[hk]; locked {
+			return true
+		}
+	}
+	if c.pendingUncertainPage != nil {
+		for _, entry := range c.pendingUncertainPage.CommitPlan.Entries {
+			if entry.Helm != nil && entry.Helm.Key == hk {
 				return true
 			}
 		}
@@ -346,7 +372,170 @@ func (c *Coordinator) applySilentTransitions() bool {
 			}
 		}
 	}
+
+	if c.applySilentHelmTransitions() {
+		changed = true
+	}
 	return changed
+}
+
+func helmSettled(snap model.HelmReleaseSnapshot) bool {
+	return snap.LatestRevision > 0 && snap.PendingStatus != model.HelmStatusUninstalling
+}
+
+func (hb *helmBaselineMem) replacedBy(snap model.HelmReleaseSnapshot, checkRevisionReset bool) bool {
+	if !hb.firstDeployedAt.IsZero() && !snap.FirstDeployedAt.IsZero() {
+		return !hb.firstDeployedAt.Equal(snap.FirstDeployedAt)
+	}
+	// Older state files did not store the first deployment time. After an
+	// absence or a restart, a lower settled revision can identify a new history.
+	return checkRevisionReset && helmSettled(snap) &&
+		snap.LatestRevision < max(hb.latestRevision, hb.deployedRevision, hb.lastFailedRevision)
+}
+
+func (c *Coordinator) applySilentHelmTransitions() bool {
+	changed := false
+	lifecycle := c.trackerCfg.NotifyHelmLifecycleEnabled()
+	if !lifecycle {
+		now := c.clock.Now()
+		for key, hb := range c.helmNotified {
+			if c.isHelmLockedInFlight(key) {
+				continue
+			}
+			snap, observed := c.helmObserved[key]
+			absentAt, absent := c.helmAbsentSince[key]
+			expired := absent && now.Sub(absentAt) >= c.trackerCfg.DebounceWindow
+			if expired || (!observed && !absent) || (observed && hb.replacedBy(snap, absent)) {
+				delete(c.helmNotified, key)
+				delete(c.helmAbsentSince, key)
+				changed = true
+			}
+		}
+	}
+
+	for key, snap := range c.helmObserved {
+		if !helmSettled(snap) || c.isHelmLockedInFlight(key) {
+			continue
+		}
+		rule, matched := c.helmMatcher.Match(key)
+		if !matched {
+			continue
+		}
+		hb, exists := c.helmNotified[key]
+		failed := snap.LatestStatus == model.HelmStatusFailed
+		if !exists {
+			if !lifecycle && (!failed || !rule.NotifyFailed) {
+				c.helmNotified[key] = buildSilentHelmBaseline(snap)
+				changed = true
+			}
+			continue
+		}
+		_, wasAbsent := c.helmAbsentSince[key]
+		if hb.replacedBy(snap, wasAbsent) {
+			continue
+		}
+
+		if hb.displayName != snap.DisplayName {
+			hb.displayName = snap.DisplayName
+			changed = true
+		}
+		if hb.firstDeployedAt.IsZero() && !snap.FirstDeployedAt.IsZero() {
+			hb.firstDeployedAt = snap.FirstDeployedAt
+			changed = true
+		}
+		if failed && !rule.NotifyFailed && snap.LatestRevision > hb.lastFailedRevision {
+			hb.lastFailedRevision = snap.LatestRevision
+			if !hb.failureNotified {
+				hb.setLatest(snap)
+			}
+			changed = true
+		}
+
+		if rule.NotifyOn != config.HelmNotifyOnChart || helmUpdateKind(snap, hb, rule.NotifyOn) != "" {
+			continue
+		}
+		if snap.DeployedRevision > 0 {
+			changed = hb.setDeployed(snap) || changed
+		}
+		if !failed && !hb.failureNotified {
+			changed = hb.setLatest(snap) || changed
+		}
+	}
+
+	return changed
+}
+
+func (hb *helmBaselineMem) setLatest(snap model.HelmReleaseSnapshot) bool {
+	next := helmVersion{snap.LatestRevision, snap.LatestStatus, snap.LatestChartName, snap.LatestChartVersion, snap.LatestAppVersion}
+	if hb.latestVersion() == next {
+		return false
+	}
+	hb.latestRevision = next.revision
+	hb.latestStatus = next.status
+	hb.latestChartName = next.chartName
+	hb.latestChartVersion = next.chartVersion
+	hb.latestAppVersion = next.appVersion
+	return true
+}
+
+func (hb *helmBaselineMem) setDeployed(snap model.HelmReleaseSnapshot) bool {
+	next := helmVersion{snap.DeployedRevision, model.HelmStatusDeployed, snap.DeployedChartName, snap.DeployedChartVersion, snap.DeployedAppVersion}
+	if hb.deployedVersion() == next {
+		return false
+	}
+	hb.deployedRevision = next.revision
+	hb.deployedChartName = next.chartName
+	hb.deployedChartVersion = next.chartVersion
+	hb.deployedAppVersion = next.appVersion
+	return true
+}
+
+type helmVersion struct {
+	revision     int
+	status       string
+	chartName    string
+	chartVersion string
+	appVersion   string
+}
+
+func (hb *helmBaselineMem) latestVersion() helmVersion {
+	return helmVersion{hb.latestRevision, hb.latestStatus, hb.latestChartName, hb.latestChartVersion, hb.latestAppVersion}
+}
+
+func (hb *helmBaselineMem) deployedVersion() helmVersion {
+	return helmVersion{hb.deployedRevision, model.HelmStatusDeployed, hb.deployedChartName, hb.deployedChartVersion, hb.deployedAppVersion}
+}
+
+func (hb *helmBaselineMem) deploymentBaseline() helmVersion {
+	if hb.deployedRevision > 0 {
+		return hb.deployedVersion()
+	}
+	return hb.latestVersion()
+}
+
+func (hb *helmBaselineMem) recoversWith(snap model.HelmReleaseSnapshot) bool {
+	return hb.failureNotified && snap.LatestStatus == model.HelmStatusDeployed &&
+		snap.LatestRevision == snap.DeployedRevision && snap.DeployedRevision >= hb.latestRevision
+}
+
+func helmUpdateKind(snap model.HelmReleaseSnapshot, hb *helmBaselineMem, mode config.HelmNotifyOn) model.ChangeKind {
+	previous := hb.latestVersion()
+	revision, chart, version := snap.LatestRevision, snap.LatestChartName, snap.LatestChartVersion
+	if snap.DeployedRevision > 0 {
+		previous = hb.deploymentBaseline()
+		revision, chart, version = snap.DeployedRevision, snap.DeployedChartName, snap.DeployedChartVersion
+	} else if snap.LatestStatus == model.HelmStatusFailed {
+		return ""
+	}
+
+	switch {
+	case previous.chartName != chart || previous.chartVersion != version:
+		return model.ChangeHelmChartUpdated
+	case hb.recoversWith(snap) || (mode == config.HelmNotifyOnRevision && previous.revision != revision):
+		return model.ChangeHelmRevisionUpdated
+	default:
+		return ""
+	}
 }
 
 func (c *Coordinator) computeDiffBatch() model.ChangeBatch {
@@ -397,11 +586,199 @@ func (c *Coordinator) computeDiffBatch() model.ChangeBatch {
 		items = append(items, diffWorkloadContainers(wObs, wb)...)
 	}
 
+	items = append(items, c.computeHelmDiffItems()...)
+
 	return model.ChangeBatch{
 		ClusterName: c.clusterIdentity.Name,
 		GeneratedAt: c.clock.Now(),
 		Timezone:    c.trackerCfg.Timezone,
 		Items:       items,
+	}
+}
+
+func (c *Coordinator) computeHelmDiffItems() []model.ChangeItem {
+	if len(c.helmObserved) == 0 && len(c.helmNotified) == 0 {
+		return nil
+	}
+	keySet := make(map[model.HelmReleaseKey]struct{}, len(c.helmObserved)+len(c.helmNotified))
+	for k := range c.helmObserved {
+		keySet[k] = struct{}{}
+	}
+	for k := range c.helmNotified {
+		keySet[k] = struct{}{}
+	}
+	allKeys := make([]model.HelmReleaseKey, 0, len(keySet))
+	for k := range keySet {
+		allKeys = append(allKeys, k)
+	}
+	slices.SortFunc(allKeys, func(a, b model.HelmReleaseKey) int { return a.Compare(b) })
+
+	var items []model.ChangeItem
+	for _, hk := range allKeys {
+		hObs, inObs := c.helmObserved[hk]
+		hb, inBase := c.helmNotified[hk]
+
+		_, wasAbsent := c.helmAbsentSince[hk]
+		if inBase && (!inObs || hb.replacedBy(hObs, wasAbsent)) {
+			if c.trackerCfg.NotifyHelmLifecycleEnabled() {
+				items = append(items, buildHelmRemovedItem(hb))
+			}
+			continue
+		}
+
+		if !inObs || !helmSettled(hObs) {
+			continue
+		}
+		rule, matched := c.helmMatcher.Match(hk)
+		if !matched {
+			continue
+		}
+		if !inBase {
+			if hObs.LatestStatus == model.HelmStatusFailed && rule.NotifyFailed {
+				items = append(items, buildHelmFailedItem(hObs, nil))
+			} else if c.trackerCfg.NotifyHelmLifecycleEnabled() {
+				items = append(items, buildHelmAddedItem(hObs))
+			}
+			continue
+		}
+
+		if kind := helmUpdateKind(hObs, hb, rule.NotifyOn); kind != "" {
+			if hObs.DeployedRevision > 0 {
+				items = append(items, buildHelmDeployedUpdateItem(kind, hObs, hb))
+			} else {
+				items = append(items, buildHelmLatestUpdateItem(kind, hObs, hb))
+			}
+		}
+
+		if rule.NotifyFailed && hObs.LatestStatus == model.HelmStatusFailed && hObs.LatestRevision > hb.lastFailedRevision {
+			items = append(items, buildHelmFailedItem(hObs, hb))
+		}
+	}
+	return items
+}
+
+func buildHelmAddedItem(hObs model.HelmReleaseSnapshot) model.ChangeItem {
+	return model.ChangeItem{
+		Kind: model.ChangeHelmReleaseAdded,
+		Helm: &model.HelmChangeSummary{
+			FirstDeployedAt:      hObs.FirstDeployedAt,
+			Key:                  hObs.Key,
+			DisplayName:          hObs.DisplayName,
+			NewRevision:          hObs.LatestRevision,
+			NewStatus:            hObs.LatestStatus,
+			NewChartName:         hObs.LatestChartName,
+			NewChartVersion:      hObs.LatestChartVersion,
+			NewAppVersion:        hObs.LatestAppVersion,
+			Description:          hObs.LatestDescription,
+			DeployedRevision:     hObs.DeployedRevision,
+			DeployedChartName:    hObs.DeployedChartName,
+			DeployedChartVersion: hObs.DeployedChartVersion,
+			DeployedAppVersion:   hObs.DeployedAppVersion,
+		},
+	}
+}
+
+func buildHelmRemovedItem(hb *helmBaselineMem) model.ChangeItem {
+	old := hb.deploymentBaseline()
+	return model.ChangeItem{
+		Kind: model.ChangeHelmReleaseRemoved,
+		Helm: &model.HelmChangeSummary{
+			Key:             hb.key,
+			DisplayName:     hb.displayName,
+			OldRevision:     old.revision,
+			OldStatus:       old.status,
+			OldChartName:    old.chartName,
+			OldChartVersion: old.chartVersion,
+			OldAppVersion:   old.appVersion,
+		},
+	}
+}
+
+func buildHelmDeployedUpdateItem(kind model.ChangeKind, hObs model.HelmReleaseSnapshot, hb *helmBaselineMem) model.ChangeItem {
+	old := hb.deploymentBaseline()
+	recovered := hb.recoversWith(hObs)
+	if recovered {
+		old = hb.latestVersion()
+	}
+	desc := ""
+	if hObs.LatestRevision == hObs.DeployedRevision {
+		desc = hObs.LatestDescription
+	}
+	return model.ChangeItem{
+		Kind: kind,
+		Helm: &model.HelmChangeSummary{
+			FirstDeployedAt:      hObs.FirstDeployedAt,
+			Recovered:            recovered,
+			Key:                  hObs.Key,
+			DisplayName:          hObs.DisplayName,
+			OldRevision:          old.revision,
+			OldStatus:            old.status,
+			OldChartName:         old.chartName,
+			OldChartVersion:      old.chartVersion,
+			OldAppVersion:        old.appVersion,
+			NewRevision:          hObs.DeployedRevision,
+			NewStatus:            "deployed",
+			NewChartName:         hObs.DeployedChartName,
+			NewChartVersion:      hObs.DeployedChartVersion,
+			NewAppVersion:        hObs.DeployedAppVersion,
+			Description:          desc,
+			DeployedRevision:     hObs.DeployedRevision,
+			DeployedChartName:    hObs.DeployedChartName,
+			DeployedChartVersion: hObs.DeployedChartVersion,
+			DeployedAppVersion:   hObs.DeployedAppVersion,
+		},
+	}
+}
+
+func buildHelmLatestUpdateItem(kind model.ChangeKind, hObs model.HelmReleaseSnapshot, hb *helmBaselineMem) model.ChangeItem {
+	return model.ChangeItem{
+		Kind: kind,
+		Helm: &model.HelmChangeSummary{
+			FirstDeployedAt: hObs.FirstDeployedAt,
+			Key:             hObs.Key,
+			DisplayName:     hObs.DisplayName,
+			OldRevision:     hb.latestRevision,
+			OldStatus:       hb.latestStatus,
+			OldChartName:    hb.latestChartName,
+			OldChartVersion: hb.latestChartVersion,
+			OldAppVersion:   hb.latestAppVersion,
+			NewRevision:     hObs.LatestRevision,
+			NewStatus:       hObs.LatestStatus,
+			NewChartName:    hObs.LatestChartName,
+			NewChartVersion: hObs.LatestChartVersion,
+			NewAppVersion:   hObs.LatestAppVersion,
+			Description:     hObs.LatestDescription,
+		},
+	}
+}
+
+func buildHelmFailedItem(hObs model.HelmReleaseSnapshot, hb *helmBaselineMem) model.ChangeItem {
+	var old helmVersion
+	if hb != nil {
+		old = hb.deploymentBaseline()
+	}
+	return model.ChangeItem{
+		Kind: model.ChangeHelmReleaseFailed,
+		Helm: &model.HelmChangeSummary{
+			FirstDeployedAt:      hObs.FirstDeployedAt,
+			Key:                  hObs.Key,
+			DisplayName:          hObs.DisplayName,
+			OldRevision:          old.revision,
+			OldStatus:            old.status,
+			OldChartName:         old.chartName,
+			OldChartVersion:      old.chartVersion,
+			OldAppVersion:        old.appVersion,
+			NewRevision:          hObs.LatestRevision,
+			NewStatus:            hObs.LatestStatus,
+			NewChartName:         hObs.LatestChartName,
+			NewChartVersion:      hObs.LatestChartVersion,
+			NewAppVersion:        hObs.LatestAppVersion,
+			Description:          hObs.LatestDescription,
+			DeployedRevision:     hObs.DeployedRevision,
+			DeployedChartName:    hObs.DeployedChartName,
+			DeployedChartVersion: hObs.DeployedChartVersion,
+			DeployedAppVersion:   hObs.DeployedAppVersion,
+		},
 	}
 }
 
@@ -597,8 +974,97 @@ func (c *Coordinator) applyCommitPlan(plan model.CommitPlan) {
 				cb.LastKnownDigests = model.SortedUniqueStrings(merged)
 			}
 			cb.AwaitingFirstDigest = false
+
+		case model.ChangeHelmReleaseRemoved:
+			if entry.Helm != nil {
+				delete(c.helmNotified, entry.Helm.Key)
+				delete(c.helmAbsentSince, entry.Helm.Key)
+			}
+
+		case model.ChangeHelmReleaseAdded:
+			if entry.Helm != nil {
+				hc := entry.Helm
+				c.helmNotified[hc.Key] = &helmBaselineMem{
+					firstDeployedAt:      hc.FirstDeployedAt,
+					key:                  hc.Key,
+					displayName:          hc.DisplayName,
+					latestRevision:       hc.LatestRevision,
+					latestStatus:         hc.LatestStatus,
+					latestChartName:      hc.LatestChartName,
+					latestChartVersion:   hc.LatestChartVersion,
+					latestAppVersion:     hc.LatestAppVersion,
+					deployedRevision:     hc.DeployedRevision,
+					deployedChartName:    hc.DeployedChartName,
+					deployedChartVersion: hc.DeployedChartVersion,
+					deployedAppVersion:   hc.DeployedAppVersion,
+					lastFailedRevision:   hc.LastFailedRevision,
+				}
+			}
+
+		case model.ChangeHelmChartUpdated, model.ChangeHelmRevisionUpdated:
+			if entry.Helm != nil {
+				hc := entry.Helm
+				hb := c.ensureHelmBaseline(hc.Key, hc.DisplayName)
+				if !hc.FirstDeployedAt.IsZero() {
+					hb.firstDeployedAt = hc.FirstDeployedAt
+				}
+				if hc.Recovered {
+					hb.failureNotified = false
+				}
+				if hc.DeployedRevision > 0 {
+					hb.deployedRevision = hc.DeployedRevision
+					hb.deployedChartName = hc.DeployedChartName
+					hb.deployedChartVersion = hc.DeployedChartVersion
+					hb.deployedAppVersion = hc.DeployedAppVersion
+				}
+				if hc.LatestRevision >= hb.latestRevision {
+					hb.latestRevision = hc.LatestRevision
+					hb.latestStatus = hc.LatestStatus
+					hb.latestChartName = hc.LatestChartName
+					hb.latestChartVersion = hc.LatestChartVersion
+					hb.latestAppVersion = hc.LatestAppVersion
+				}
+			}
+
+		case model.ChangeHelmReleaseFailed:
+			if entry.Helm != nil {
+				hc := entry.Helm
+				hb := c.ensureHelmBaseline(hc.Key, hc.DisplayName)
+				if !hc.FirstDeployedAt.IsZero() {
+					hb.firstDeployedAt = hc.FirstDeployedAt
+				}
+				hb.failureNotified = true
+				hb.latestRevision = hc.LatestRevision
+				hb.latestStatus = hc.LatestStatus
+				hb.latestChartName = hc.LatestChartName
+				hb.latestChartVersion = hc.LatestChartVersion
+				hb.latestAppVersion = hc.LatestAppVersion
+				hb.lastFailedRevision = max(hb.lastFailedRevision, hc.LastFailedRevision)
+				if hc.DeployedRevision > 0 {
+					hb.deployedRevision = hc.DeployedRevision
+					hb.deployedChartName = hc.DeployedChartName
+					hb.deployedChartVersion = hc.DeployedChartVersion
+					hb.deployedAppVersion = hc.DeployedAppVersion
+				}
+			}
 		}
 	}
+}
+
+func (c *Coordinator) ensureHelmBaseline(key model.HelmReleaseKey, displayName string) *helmBaselineMem {
+	hb, ok := c.helmNotified[key]
+	if !ok {
+		hb = &helmBaselineMem{
+			key:         key,
+			displayName: displayName,
+		}
+		c.helmNotified[key] = hb
+		return hb
+	}
+	if displayName != "" {
+		hb.displayName = displayName
+	}
+	return hb
 }
 
 func (c *Coordinator) ensureWorkloadBaseline(key model.WorkloadKey, displayName, uid string) *workloadBaselineMem {
@@ -629,12 +1095,23 @@ func (c *Coordinator) persistBaseline(ctx context.Context) {
 	}
 	model.SortWorkloadBaselines(workloads)
 
+	var helmReleases []model.HelmReleaseBaseline
+	if len(c.helmNotified) > 0 {
+		helmReleases = make([]model.HelmReleaseBaseline, 0, len(c.helmNotified))
+		for _, hb := range c.helmNotified {
+			helmReleases = append(helmReleases, hb.toPersisted())
+		}
+		model.SortHelmReleaseBaselines(helmReleases)
+	}
+
 	st := model.PersistedState{
 		SchemaVersion:      model.StateSchemaVersion,
 		Cluster:            c.clusterIdentity,
 		TargetsFingerprint: c.targetsFingerprint,
 		UpdatedAt:          c.clock.Now(),
 		Workloads:          workloads,
+		HelmReleases:       helmReleases,
+		HelmTargets:        c.helmMatcher.Selections(),
 	}
 
 	if err := c.stateStore.Save(ctx, st); err != nil {
@@ -684,6 +1161,51 @@ func buildSilentWorkloadBaseline(w model.WorkloadSnapshot) *workloadBaselineMem 
 		displayName: w.DisplayName,
 		uid:         w.UID,
 		containers:  ctrs,
+	}
+}
+
+func buildSilentHelmBaseline(hr model.HelmReleaseSnapshot) *helmBaselineMem {
+	lastFailed := 0
+	if hr.LatestStatus == model.HelmStatusFailed {
+		lastFailed = hr.LatestRevision
+	}
+	return &helmBaselineMem{
+		firstDeployedAt:      hr.FirstDeployedAt,
+		key:                  hr.Key,
+		displayName:          hr.DisplayName,
+		latestRevision:       hr.LatestRevision,
+		latestStatus:         hr.LatestStatus,
+		latestChartName:      hr.LatestChartName,
+		latestChartVersion:   hr.LatestChartVersion,
+		latestAppVersion:     hr.LatestAppVersion,
+		deployedRevision:     hr.DeployedRevision,
+		deployedChartName:    hr.DeployedChartName,
+		deployedChartVersion: hr.DeployedChartVersion,
+		deployedAppVersion:   hr.DeployedAppVersion,
+		lastFailedRevision:   lastFailed,
+	}
+}
+
+func helmBaselineFromPersisted(hb model.HelmReleaseBaseline) *helmBaselineMem {
+	lastFailed := hb.LastFailedRevision
+	if hb.LatestStatus == model.HelmStatusFailed && hb.LatestRevision > lastFailed {
+		lastFailed = hb.LatestRevision
+	}
+	return &helmBaselineMem{
+		firstDeployedAt:      hb.FirstDeployedAt,
+		failureNotified:      hb.FailureNotified,
+		key:                  hb.Key,
+		displayName:          hb.DisplayName,
+		latestRevision:       hb.LatestRevision,
+		latestStatus:         hb.LatestStatus,
+		latestChartName:      hb.LatestChartName,
+		latestChartVersion:   hb.LatestChartVersion,
+		latestAppVersion:     hb.LatestAppVersion,
+		deployedRevision:     hb.DeployedRevision,
+		deployedChartName:    hb.DeployedChartName,
+		deployedChartVersion: hb.DeployedChartVersion,
+		deployedAppVersion:   hb.DeployedAppVersion,
+		lastFailedRevision:   lastFailed,
 	}
 }
 
@@ -778,6 +1300,10 @@ func cloneChangePage(p model.ChangePage) model.ChangePage {
 	cp.Items = make([]model.ChangeItem, len(p.Items))
 	for i, it := range p.Items {
 		itCopy := it
+		if it.Helm != nil {
+			hCopy := *it.Helm
+			itCopy.Helm = &hCopy
+		}
 		itCopy.OldDigests = slices.Clone(it.OldDigests)
 		itCopy.NewDigests = slices.Clone(it.NewDigests)
 		itCopy.RuntimeGroups = cloneRuntimeGroups(it.RuntimeGroups)
@@ -787,6 +1313,10 @@ func cloneChangePage(p model.ChangePage) model.ChangePage {
 	cp.CommitPlan.Entries = make([]model.CommitEntry, len(p.CommitPlan.Entries))
 	for i, e := range p.CommitPlan.Entries {
 		eCopy := e
+		if e.Helm != nil {
+			hcCopy := *e.Helm
+			eCopy.Helm = &hcCopy
+		}
 		eCopy.TargetDigests = slices.Clone(e.TargetDigests)
 		cp.CommitPlan.Entries[i] = eCopy
 	}

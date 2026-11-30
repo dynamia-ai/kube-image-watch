@@ -160,17 +160,23 @@ func newValidateCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			hm, err := matcher.NewHelmMatcher(cfg.HelmTargets)
+			if err != nil {
+				return err
+			}
 			notifierMode := "validated"
 			if skipNotifier {
 				notifierMode = "skipped (--skip-notifier)"
 			}
 			_, err = fmt.Fprintf(
 				cmd.OutOrStdout(),
-				"Configuration valid: cluster=%s, context=%s, namespaces=%v, rules=%d, fingerprint=%s, notifier=%s\n",
+				"Configuration valid: cluster=%s, context=%s, namespaces=%v, rules=%d, helmNamespaces=%v, helmRules=%d, fingerprint=%s, notifier=%s\n",
 				cfg.Cluster.Name,
 				cfg.Cluster.Context,
 				m.Namespaces(),
 				len(cfg.Targets),
+				hm.Namespaces(),
+				len(cfg.HelmTargets),
 				cfg.TargetsFingerprint(),
 				notifierMode,
 			)
