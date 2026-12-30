@@ -201,10 +201,11 @@ func (cb ContainerBaseline) Key() ContainerKey {
 
 // WorkloadBaseline stores the persisted baseline of a tracked workload.
 type WorkloadBaseline struct {
-	Key         WorkloadKey         `json:"key"`
-	DisplayName string              `json:"displayName,omitempty"`
-	UID         string              `json:"uid"`
-	Containers  []ContainerBaseline `json:"containers"`
+	DesiredReplicas int32               `json:"desiredReplicas,omitempty"`
+	Key             WorkloadKey         `json:"key"`
+	DisplayName     string              `json:"displayName,omitempty"`
+	UID             string              `json:"uid"`
+	Containers      []ContainerBaseline `json:"containers"`
 }
 
 // Standard Helm release status strings.
@@ -300,6 +301,7 @@ type HelmTargetSelection struct {
 
 // PersistedState is the v1 JSON state file payload.
 type PersistedState struct {
+	PendingScaleDowns  []ScaleToZero         `json:"pendingScaleDowns,omitempty"`
 	SchemaVersion      int                   `json:"schemaVersion"`
 	Cluster            ClusterIdentity       `json:"cluster"`
 	TargetsFingerprint string                `json:"targetsFingerprint"`
@@ -309,12 +311,29 @@ type PersistedState struct {
 	HelmTargets        []HelmTargetSelection `json:"helmTargets"`
 }
 
+// ScaleToZero records an observed transition independently of the latest snapshot.
+type ScaleToZero struct {
+	Key              WorkloadKey `json:"key"`
+	UID              string      `json:"uid"`
+	Generation       int64       `json:"generation"`
+	DisplayName      string      `json:"displayName,omitempty"`
+	PreviousReplicas int32       `json:"previousReplicas"`
+	EarlierCount     int         `json:"earlierCount,omitempty"`
+}
+
+// Matches reports whether the page acknowledges this exact scale event.
+func (s ScaleToZero) Matches(entry CommitEntry) bool {
+	return entry.Kind == ChangeScaledToZero && s.Key == entry.Workload &&
+		s.UID == entry.WorkloadUID && s.Generation == entry.WorkloadGeneration
+}
+
 // ChangeKind classifies container, workload, or Helm release lifecycle transitions.
 type ChangeKind string
 
 const (
 	ChangeWorkloadAdded    ChangeKind = "WorkloadAdded"
 	ChangeWorkloadRemoved  ChangeKind = "WorkloadRemoved"
+	ChangeScaledToZero     ChangeKind = "ScaledToZero"
 	ChangeSpecUpdated      ChangeKind = "SpecUpdated"
 	ChangeDigestUpdated    ChangeKind = "DigestUpdated"
 	ChangeContainerAdded   ChangeKind = "ContainerAdded"
@@ -383,6 +402,8 @@ type HelmChangeSummary struct {
 
 // ChangeItem is the atomic pagination unit (one container change, workload lifecycle entry, or Helm release change).
 type ChangeItem struct {
+	EarlierScaleDowns        int                     `json:"earlierScaleDowns,omitempty"`
+	OldDesiredReplicas       int32                   `json:"oldDesiredReplicas,omitempty"`
 	Workload                 WorkloadSummary         `json:"workload"`
 	Helm                     *HelmChangeSummary      `json:"helm,omitempty"`
 	Kind                     ChangeKind              `json:"kind"`
@@ -428,6 +449,7 @@ type CommitEntry struct {
 	Helm                  *HelmCommitTarget `json:"helm,omitempty"`
 	DisplayName           string            `json:"displayName,omitempty"`
 	WorkloadUID           string            `json:"workloadUID,omitempty"`
+	WorkloadGeneration    int64             `json:"workloadGeneration,omitempty"`
 	Kind                  ChangeKind        `json:"kind"`
 	HasContainer          bool              `json:"hasContainer,omitempty"`
 	Container             ContainerKey      `json:"container,omitempty"`

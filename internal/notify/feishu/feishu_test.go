@@ -398,6 +398,26 @@ func TestMixedChangeCardAndHelmSummaryRenderingWithinBudget(t *testing.T) {
 	assert.Contains(t, string(rawCard), "gpu-stack-0.1.0 (rev 1)")
 	assert.Contains(t, string(rawCard), "gpu-stack-0.2.0 (rev 2)")
 
+	// A historical scale event must not hide the current workload header after recovery.
+	scale := model.ChangeItem{
+		Kind: model.ChangeScaledToZero, Workload: model.WorkloadSummary{Key: batch.Items[0].Workload.Key},
+		OldDesiredReplicas: 3,
+	}
+	batch.Items = append([]model.ChangeItem{scale}, batch.Items...)
+	pages, _, err = feishu.BuildChangePages(batch, "", 5)
+	require.NoError(t, err)
+	require.Len(t, pages, 1)
+	card = feishu.RenderChangeCard(pages[0], "")
+	assert.Contains(t, card.Header.Title.Content, "缩容至 0")
+	assert.Contains(t, card.Header.Title.Content, "Helm")
+	assert.Equal(t, "orange", card.Header.Template)
+	rawCard, err = feishu.MarshalEnvelopeBytes(card, now, "", false)
+	require.NoError(t, err)
+	assert.LessOrEqual(t, len(rawCard), feishu.MaxPayloadBytes)
+	assert.Contains(t, string(rawCard), "3 → 0")
+	assert.Contains(t, string(rawCard), "整体 Ready")
+	assert.Contains(t, string(rawCard), "gpu-stack-0.2.0 (rev 2)")
+
 	summaryCards, err := feishu.BuildSummaryCards(model.ClusterSnapshot{
 		ClusterName:  "gpu-staging",
 		SyncStatus:   model.SyncStatusSynced,

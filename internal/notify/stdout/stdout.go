@@ -94,6 +94,19 @@ func (n *Notifier) SendChangePage(_ context.Context, page model.ChangePage) erro
 		return err
 	}
 	for _, it := range page.Items {
+		if it.Kind == model.ChangeScaledToZero {
+			line := fmt.Sprintf("- %s | %s | desired replicas: %d -> 0", it.Workload.Key, it.Kind, it.OldDesiredReplicas)
+			if it.EarlierScaleDowns > 0 {
+				line += fmt.Sprintf(" | earlier transitions: %d", it.EarlierScaleDowns)
+			}
+			if it.Workload.DesiredReplicas > 0 {
+				line += fmt.Sprintf(" | recovered desired replicas: %d", it.Workload.DesiredReplicas)
+			}
+			if _, err := fmt.Fprintln(n.out, line); err != nil {
+				return err
+			}
+			continue
+		}
 		if it.Kind.IsHelm() && it.Helm != nil {
 			if err := writeHelmDryRunItem(n.out, it); err != nil {
 				return err

@@ -266,7 +266,11 @@ func RenderChangeCard(page model.ChangePage, titlePrefix string) CardV2 {
 
 	hasWorkloads := false
 	hasHelm := false
+	hasScaleDown := false
 	for _, it := range page.Items {
+		if it.Kind == model.ChangeScaledToZero {
+			hasScaleDown = true
+		}
 		if it.Kind.IsHelm() {
 			hasHelm = true
 		} else {
@@ -276,6 +280,10 @@ func RenderChangeCard(page model.ChangePage, titlePrefix string) CardV2 {
 
 	var title string
 	switch {
+	case hasScaleDown && hasHelm:
+		title = fmt.Sprintf("[%s] K8s 工作负载缩容至 0 与 Helm 变更通知", page.ClusterName)
+	case hasScaleDown:
+		title = fmt.Sprintf("[%s] K8s 工作负载缩容至 0", page.ClusterName)
 	case hasWorkloads && hasHelm:
 		title = fmt.Sprintf("[%s] K8s 镜像与 Helm 变更通知", page.ClusterName)
 	case hasHelm:
@@ -321,7 +329,11 @@ func RenderChangeCard(page model.ChangePage, titlePrefix string) CardV2 {
 		}
 		md := renderChangeItemMarkdown(item, !sameWorkload)
 		if mixedSections && !printedWorkloadGroup {
-			md = "**📦 工作负载镜像变更**\n" + md
+			heading := "**📦 工作负载镜像变更**\n"
+			if hasScaleDown {
+				heading = "**📦 工作负载变更**\n"
+			}
+			md = heading + md
 			printedWorkloadGroup = true
 		}
 		elements = append(elements, CardElement{
@@ -330,7 +342,7 @@ func RenderChangeCard(page model.ChangePage, titlePrefix string) CardV2 {
 		})
 		lastWorkload = item.Workload.Key
 		hasPrevItem = true
-		hasPrevWorkload = true
+		hasPrevWorkload = item.Kind != model.ChangeScaledToZero
 	}
 
 	elements = append(elements, CardElement{Tag: cardTagHR})
@@ -611,7 +623,7 @@ func selectChangeTemplate(items []model.ChangeItem) string {
 		if it.Kind != model.ChangeWorkloadRemoved {
 			allRemoved = false
 		}
-		if it.Kind == model.ChangeDigestUpdated || len(it.NewDigests) > 1 || len(it.RuntimeGroups) > 1 {
+		if it.Kind == model.ChangeScaledToZero || it.Kind == model.ChangeDigestUpdated || len(it.NewDigests) > 1 || len(it.RuntimeGroups) > 1 {
 			hasOrange = true
 		}
 		if it.Kind != model.ChangeWorkloadRemoved && it.Workload.UpdatedReadyReplicas < it.Workload.TargetDesiredReplicas {
@@ -644,6 +656,16 @@ func renderChangeItemMarkdown(item model.ChangeItem, includeWorkloadHeader bool)
 		title = fmt.Sprintf("%s (`%s`)", w.DisplayName, w.Key.String())
 	}
 
+	if item.Kind == model.ChangeScaledToZero {
+		fmt.Fprintf(&b, "**%s** 已缩容至 0，期望副本数 **`%d → 0`**", title, item.OldDesiredReplicas)
+		if item.EarlierScaleDowns > 0 {
+			fmt.Fprintf(&b, "（另有 %d 次更早的缩零）", item.EarlierScaleDowns)
+		}
+		if w.DesiredReplicas > 0 {
+			fmt.Fprintf(&b, "，生成通知时期望副本数已恢复至 `%d`", w.DesiredReplicas)
+		}
+		return b.String()
+	}
 	if includeWorkloadHeader {
 		if item.Kind == model.ChangeWorkloadRemoved {
 			fmt.Fprintf(&b, "**%s** — `WorkloadRemoved`\n", title)

@@ -30,6 +30,9 @@ type WorkloadUpdateEvent struct {
 	Key      model.WorkloadKey
 	Snapshot *model.WorkloadSnapshot
 	Exists   bool
+	// The callback's old/new pair can capture a transition even when the
+	// recomputed snapshot already shows a subsequent recovery.
+	ScaleToZero *model.ScaleToZero
 }
 
 // HelmReleaseUpdateEvent carries a release update or a namespace rescan when a deletion cannot be attributed to one release.
@@ -635,10 +638,42 @@ func (w *Watcher) handleWorkloadObj(ns string, kind model.WorkloadKind, obj any)
 
 func (w *Watcher) handleWorkloadUpdate(ns string, kind model.WorkloadKind, oldObj, newObj any) {
 	if meta, ok := newObj.(metav1.Object); ok && meta != nil {
-		w.emitRecomputed(model.WorkloadKey{Namespace: ns, Kind: kind, Name: meta.GetName()})
+		key := model.WorkloadKey{Namespace: ns, Kind: kind, Name: meta.GetName()}
+		w.emitWorkloadUpdate(key, w.scaleToZero(key, oldObj, newObj))
 		return
 	}
 	w.handleWorkloadObj(ns, kind, oldObj)
+}
+
+func (w *Watcher) scaleToZero(key model.WorkloadKey, oldObj, newObj any) *model.ScaleToZero {
+	old, previous := replicaSpec(oldObj)
+	next, desired := replicaSpec(newObj)
+	if old == nil || next == nil || previous <= 0 || desired != 0 || old.UID != next.UID ||
+		old.DeletionTimestamp != nil || next.DeletionTimestamp != nil {
+		return nil
+	}
+	if _, matched := w.matcher.Match(key, old.Labels); !matched {
+		return nil
+	}
+	rule, matched := w.matcher.Match(key, next.Labels)
+	if !matched {
+		return nil
+	}
+	return &model.ScaleToZero{
+		Key: key, UID: string(next.UID), Generation: next.Generation,
+		DisplayName: rule.DisplayName, PreviousReplicas: previous,
+	}
+}
+
+func replicaSpec(obj any) (*metav1.ObjectMeta, int32) {
+	switch workload := obj.(type) {
+	case *appsv1.Deployment:
+		return &workload.ObjectMeta, desiredReplicas(workload.Spec.Replicas)
+	case *appsv1.StatefulSet:
+		return &workload.ObjectMeta, desiredReplicas(workload.Spec.Replicas)
+	default:
+		return nil, 0
+	}
 }
 
 func (w *Watcher) handleRSAdd(obj any) {
@@ -844,6 +879,10 @@ func (w *Watcher) maybeCleanupRSOwner(ns string, rsUID types.UID) {
 }
 
 func (w *Watcher) emitRecomputed(key model.WorkloadKey) {
+	w.emitWorkloadUpdate(key, nil)
+}
+
+func (w *Watcher) emitWorkloadUpdate(key model.WorkloadKey, scale *model.ScaleToZero) {
 	if !w.readyForEvents.Load() {
 		return
 	}
@@ -854,9 +893,10 @@ func (w *Watcher) emitRecomputed(key model.WorkloadKey) {
 
 	snap, exists := w.buildSingleWorkloadFromStores(key, w.clock.Now())
 	ev := WorkloadUpdateEvent{
-		Key:      key,
-		Snapshot: snap,
-		Exists:   exists,
+		ScaleToZero: scale,
+		Key:         key,
+		Snapshot:    snap,
+		Exists:      exists,
 	}
 
 	stopCh := w.stopChan()

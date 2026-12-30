@@ -77,10 +77,12 @@ func (hb *helmBaselineMem) toPersisted() model.HelmReleaseBaseline {
 }
 
 type workloadBaselineMem struct {
-	key         model.WorkloadKey
-	displayName string
-	uid         string
-	containers  map[model.ContainerKey]*model.ContainerBaseline
+	lastScaleGeneration int64
+	desiredReplicas     int32
+	key                 model.WorkloadKey
+	displayName         string
+	uid                 string
+	containers          map[model.ContainerKey]*model.ContainerBaseline
 }
 
 func (wb *workloadBaselineMem) toPersisted() model.WorkloadBaseline {
@@ -96,10 +98,11 @@ func (wb *workloadBaselineMem) toPersisted() model.WorkloadBaseline {
 	}
 	model.SortContainerBaselines(ctrs)
 	return model.WorkloadBaseline{
-		Key:         wb.key,
-		DisplayName: wb.displayName,
-		UID:         wb.uid,
-		Containers:  ctrs,
+		DesiredReplicas: wb.desiredReplicas,
+		Key:             wb.key,
+		DisplayName:     wb.displayName,
+		UID:             wb.uid,
+		Containers:      ctrs,
 	}
 }
 
@@ -149,6 +152,8 @@ type Coordinator struct {
 	logger             *slog.Logger
 
 	observed             map[model.WorkloadKey]model.WorkloadSnapshot
+	pendingScaleDowns    []model.ScaleToZero
+	scaleDirty           bool
 	notified             map[model.WorkloadKey]*workloadBaselineMem
 	absentSince          map[model.WorkloadKey]time.Time
 	helmObserved         map[model.HelmReleaseKey]model.HelmReleaseSnapshot
@@ -162,6 +167,7 @@ type Coordinator struct {
 	stateSaveTimer       model.Timer
 	stateDirty           bool
 	inFlight             bool
+	inFlightPlan         model.CommitPlan
 	inFlightTargets      map[inFlightTarget]struct{}
 	inFlightHelmTargets  map[model.HelmReleaseKey]struct{}
 	flushQueue           []model.ChangePage
@@ -346,15 +352,25 @@ func (c *Coordinator) Bootstrap(ctx context.Context) error {
 func (c *Coordinator) restoreFromPersisted(ctx context.Context, persisted model.PersistedState) {
 	fpChanged := persisted.TargetsFingerprint != c.targetsFingerprint
 	dirtyPersist := fpChanged
+	for _, scale := range persisted.PendingScaleDowns {
+		if _, matched := c.observed[scale.Key]; !matched && fpChanged {
+			if _, possible := c.matcher.CanMatchKey(scale.Key); !possible || c.source.HasRawWorkload(scale.Key) {
+				continue
+			}
+		}
+		c.pendingScaleDowns = append(c.pendingScaleDowns, scale)
+	}
 
 	for _, wb := range persisted.Workloads {
 		wObs, inObserved := c.observed[wb.Key]
 		if inObserved {
+			c.restoreReplicaTransition(wb, wObs)
 			mem := &workloadBaselineMem{
-				key:         wb.Key,
-				displayName: wObs.DisplayName,
-				uid:         wb.UID,
-				containers:  make(map[model.ContainerKey]*model.ContainerBaseline, len(wb.Containers)),
+				desiredReplicas: wb.DesiredReplicas,
+				key:             wb.Key,
+				displayName:     wObs.DisplayName,
+				uid:             wb.UID,
+				containers:      make(map[model.ContainerKey]*model.ContainerBaseline, len(wb.Containers)),
 			}
 			// Evaluate the live workload's actual rule (including labelSelector) rather than ignoring labels.
 			matchedRule, hasRule := c.source.MatchWorkloadRule(wb.Key)
@@ -400,10 +416,11 @@ func (c *Coordinator) restoreFromPersisted(ctx context.Context, persisted model.
 		}
 
 		mem := &workloadBaselineMem{
-			key:         wb.Key,
-			displayName: wb.DisplayName,
-			uid:         wb.UID,
-			containers:  make(map[model.ContainerKey]*model.ContainerBaseline, len(wb.Containers)),
+			desiredReplicas: wb.DesiredReplicas,
+			key:             wb.Key,
+			displayName:     wb.DisplayName,
+			uid:             wb.UID,
+			containers:      make(map[model.ContainerKey]*model.ContainerBaseline, len(wb.Containers)),
 		}
 		for _, cb := range wb.Containers {
 			cbCopy := cb
@@ -693,6 +710,9 @@ func (c *Coordinator) broadcastIdleChange() {
 }
 
 func (c *Coordinator) applyObservedEvent(ev kube.WorkloadUpdateEvent) {
+	if ev.ScaleToZero != nil {
+		c.recordScaleToZero(*ev.ScaleToZero)
+	}
 	if ev.Exists && ev.Snapshot != nil {
 		c.observed[ev.Key] = *ev.Snapshot
 		delete(c.absentSince, ev.Key)
@@ -704,6 +724,62 @@ func (c *Coordinator) applyObservedEvent(ev kube.WorkloadUpdateEvent) {
 			c.absentSince[ev.Key] = c.clock.Now()
 		}
 	}
+}
+
+func (c *Coordinator) restoreReplicaTransition(wb model.WorkloadBaseline, next model.WorkloadSnapshot) {
+	if wb.DesiredReplicas <= 0 || next.DesiredReplicas != 0 || wb.UID != next.UID ||
+		(next.Key.Kind != model.KindDeployment && next.Key.Kind != model.KindStatefulSet) {
+		return
+	}
+	c.recordScaleToZero(model.ScaleToZero{
+		Key: next.Key, UID: next.UID, Generation: next.Generation,
+		DisplayName: next.DisplayName, PreviousReplicas: wb.DesiredReplicas,
+	})
+}
+
+func (c *Coordinator) recordScaleToZero(scale model.ScaleToZero) {
+	if c.notifier == nil {
+		return
+	}
+	// The startup snapshot and buffered informer update can cover the same generation.
+	if wb := c.notified[scale.Key]; wb != nil && wb.uid == scale.UID && scale.Generation > 0 && scale.Generation <= wb.lastScaleGeneration {
+		return
+	}
+	latest := -1
+	for i, pending := range c.pendingScaleDowns {
+		if pending.Key != scale.Key {
+			continue
+		}
+		if pending.UID == scale.UID && pending.Generation == scale.Generation {
+			return
+		}
+		latest = i
+	}
+	// During an outage retain the latest transition and count earlier ones.
+	// A page already handed to the notifier must remain independently committable.
+	if latest >= 0 && c.canCombineScaleDown(c.pendingScaleDowns[latest]) {
+		scale.EarlierCount = c.pendingScaleDowns[latest].EarlierCount + 1
+		c.pendingScaleDowns[latest] = scale
+		c.scaleDirty = true
+		return
+	}
+	c.pendingScaleDowns = append(c.pendingScaleDowns, scale)
+	c.scaleDirty = true
+}
+
+func (c *Coordinator) canCombineScaleDown(pending model.ScaleToZero) bool {
+	if c.retryAttempt == 0 && !c.permanentConfigErr {
+		return false
+	}
+	if slices.ContainsFunc(c.inFlightPlan.Entries, pending.Matches) {
+		return false
+	}
+	for _, page := range c.flushQueue {
+		if slices.ContainsFunc(page.CommitPlan.Entries, pending.Matches) {
+			return false
+		}
+	}
+	return c.pendingUncertainPage == nil || !slices.ContainsFunc(c.pendingUncertainPage.CommitPlan.Entries, pending.Matches)
 }
 
 func (c *Coordinator) applyHelmObservedEvent(ev kube.HelmReleaseUpdateEvent) {

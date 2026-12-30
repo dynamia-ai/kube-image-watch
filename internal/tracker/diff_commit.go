@@ -140,9 +140,13 @@ func (c *Coordinator) onFlushTimer(ctx context.Context) {
 
 func (c *Coordinator) dispatchPage(ctx context.Context, page model.ChangePage) {
 	c.inFlight = true
+	c.inFlightPlan = page.CommitPlan
 	clear(c.inFlightTargets)
 	clear(c.inFlightHelmTargets)
 	for _, entry := range page.CommitPlan.Entries {
+		if entry.Kind == model.ChangeScaledToZero {
+			continue
+		}
 		if entry.Helm != nil {
 			c.inFlightHelmTargets[entry.Helm.Key] = struct{}{}
 			continue
@@ -166,6 +170,7 @@ func (c *Coordinator) dispatchPage(ctx context.Context, page model.ChangePage) {
 
 func (c *Coordinator) handlePageSendResult(ctx context.Context, res pageSendResult) {
 	c.inFlight = false
+	c.inFlightPlan = model.CommitPlan{}
 	clear(c.inFlightTargets)
 	clear(c.inFlightHelmTargets)
 
@@ -272,7 +277,7 @@ func (c *Coordinator) isTargetLockedInFlight(wk model.WorkloadKey, ck model.Cont
 	}
 	if c.pendingUncertainPage != nil {
 		for _, entry := range c.pendingUncertainPage.CommitPlan.Entries {
-			if entry.Helm == nil && entry.Workload == wk && (!entry.HasContainer || entry.Container == ck) {
+			if entry.Kind != model.ChangeScaledToZero && entry.Helm == nil && entry.Workload == wk && (!entry.HasContainer || entry.Container == ck) {
 				return true
 			}
 		}
@@ -302,7 +307,8 @@ func (c *Coordinator) isHelmLockedInFlight(hk model.HelmReleaseKey) bool {
 // applySilentTransitions executes silent UID sync, silent first-digest latch, silent subset narrowing,
 // and silent lifecycle updates when notifyWorkloadLifecycle is false.
 func (c *Coordinator) applySilentTransitions() bool {
-	changed := false
+	changed := c.scaleDirty
+	c.scaleDirty = false
 
 	// Handle workloads when lifecycle notifications are disabled.
 	if !c.trackerCfg.NotifyWorkloadLifecycle {
@@ -333,9 +339,17 @@ func (c *Coordinator) applySilentTransitions() bool {
 			continue
 		}
 
-		// Same-name Workload UID replacement: update UID while strictly preserving container digest baselines.
-		if wb.uid != wObs.UID || wb.displayName != wObs.DisplayName {
+		if wb.desiredReplicas != wObs.DesiredReplicas {
+			wb.desiredReplicas = wObs.DesiredReplicas
+			changed = true
+		}
+		// Generation numbers are local to a UID. Digest baselines survive recreation.
+		if wb.uid != wObs.UID {
+			wb.lastScaleGeneration = 0
 			wb.uid = wObs.UID
+			changed = true
+		}
+		if wb.displayName != wObs.DisplayName {
 			wb.displayName = wObs.DisplayName
 			changed = true
 		}
@@ -553,6 +567,22 @@ func (c *Coordinator) computeDiffBatch() model.ChangeBatch {
 	slices.SortFunc(allKeys, func(a, b model.WorkloadKey) int { return a.Compare(b) })
 
 	var items []model.ChangeItem
+	for _, scale := range c.pendingScaleDowns {
+		var current int32
+		if w, ok := c.observed[scale.Key]; ok && w.UID == scale.UID {
+			current = w.DesiredReplicas
+		}
+		items = append(items, model.ChangeItem{
+			Kind:              model.ChangeScaledToZero,
+			EarlierScaleDowns: scale.EarlierCount,
+			Workload: model.WorkloadSummary{
+				Key: scale.Key, DisplayName: scale.DisplayName,
+				UID: scale.UID, Generation: scale.Generation,
+				DesiredReplicas: current,
+			},
+			OldDesiredReplicas: scale.PreviousReplicas,
+		})
+	}
 	for _, wk := range allKeys {
 		wObs, inObs := c.observed[wk]
 		wb, inBase := c.notified[wk]
@@ -925,6 +955,14 @@ func diffWorkloadContainers(wObs model.WorkloadSnapshot, wb *workloadBaselineMem
 func (c *Coordinator) applyCommitPlan(plan model.CommitPlan) {
 	for _, entry := range plan.Entries {
 		switch entry.Kind {
+		case model.ChangeScaledToZero:
+			c.pendingScaleDowns = slices.DeleteFunc(c.pendingScaleDowns, func(scale model.ScaleToZero) bool {
+				return scale.Matches(entry)
+			})
+			if wb := c.notified[entry.Workload]; wb != nil && wb.uid == entry.WorkloadUID {
+				wb.lastScaleGeneration = max(wb.lastScaleGeneration, entry.WorkloadGeneration)
+			}
+
 		case model.ChangeWorkloadRemoved:
 			delete(c.notified, entry.Workload)
 			delete(c.absentSince, entry.Workload)
@@ -1071,10 +1109,11 @@ func (c *Coordinator) ensureWorkloadBaseline(key model.WorkloadKey, displayName,
 	wb, ok := c.notified[key]
 	if !ok {
 		wb = &workloadBaselineMem{
-			key:         key,
-			displayName: displayName,
-			uid:         uid,
-			containers:  make(map[model.ContainerKey]*model.ContainerBaseline),
+			desiredReplicas: c.observed[key].DesiredReplicas,
+			key:             key,
+			displayName:     displayName,
+			uid:             uid,
+			containers:      make(map[model.ContainerKey]*model.ContainerBaseline),
 		}
 		c.notified[key] = wb
 		return wb
@@ -1105,6 +1144,7 @@ func (c *Coordinator) persistBaseline(ctx context.Context) {
 	}
 
 	st := model.PersistedState{
+		PendingScaleDowns:  slices.Clone(c.pendingScaleDowns),
 		SchemaVersion:      model.StateSchemaVersion,
 		Cluster:            c.clusterIdentity,
 		TargetsFingerprint: c.targetsFingerprint,
@@ -1157,10 +1197,11 @@ func buildSilentWorkloadBaseline(w model.WorkloadSnapshot) *workloadBaselineMem 
 		}
 	}
 	return &workloadBaselineMem{
-		key:         w.Key,
-		displayName: w.DisplayName,
-		uid:         w.UID,
-		containers:  ctrs,
+		desiredReplicas: w.DesiredReplicas,
+		key:             w.Key,
+		displayName:     w.DisplayName,
+		uid:             w.UID,
+		containers:      ctrs,
 	}
 }
 
