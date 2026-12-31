@@ -1,11 +1,12 @@
 # kube-image-watch
 
-`kube-image-watch` 是面向共享测试与生产环境的只读 Kubernetes 镜像与 Helm Release 版本变更监控服务。服务持续观测指定命名空间内 `Deployment`、`DaemonSet`、`StatefulSet` 的期望镜像声明、所属活跃 Pod 实际运行分布，以及可选的 Helm Release（Chart 版本与 Revision）变更，在抑制扩缩容、常规重启和 `pending-*` 暂态噪声的同时，把真实版本变更与版本总览推送至飞书群自定义机器人。
+`kube-image-watch` 以只读方式监控 Kubernetes 集群，通过飞书群自定义机器人推送镜像变更、缩容至 0 的告警和版本总览。服务监控指定命名空间内 `Deployment`、`DaemonSet` 和 `StatefulSet` 的镜像声明及所属活跃 Pod 的运行分布，也可监听 Helm Release 的 Chart 版本与 Revision 变更。
 
 详细架构与状态机边界见 [设计方案](docs/design.md)。
 
 ## 核心能力
 
+- **缩容至 0 告警**。当已监控的 `Deployment` 或 `StatefulSet` 的 `spec.replicas` 从正数变为 0 时，默认发送告警，即使镜像和 Helm 版本都没变。首次观测到 0、仅就绪副本数降为 0、正数之间的扩缩容均不触发此告警。
 - 双层运行快照：同时展示 Workload `spec.template` 声明的期望镜像与沿完整控制器 `ownerReferences` 属主链聚合的活跃 Pod 运行分布，清晰区分整体 `Ready` 与目标版本 `UpdatedReady`，直观暴露 `ImagePullBackOff` 或 `StatefulSet` 分区更新中的新旧并存状态。
 - 精确识别镜像变更：支持 Spec 镜像引用变更（`SpecUpdated`）与可变 Tag（如 `:latest`、`-dev`）目标 revision 运行态摘要变更（`DigestUpdated`），严格隔离无控制器属主的临时调试 Pod。
 - Helm Release / Chart 版本监听（可选）：按命名空间与 `owner=helm` 标签最小化监听 `helm.sh/release.v1` Secret 元数据（严格只反序列化 Chart 名、版本、`appVersion` 与部署状态，绝不解析或打印 `values` 与 `manifest`），支持 `notifyOn: chart | revision`、暂态 `pending-*` 抑制、最新尝试 `failed` 橙色警示（同步展示上次成功 `deployed` 的生效版本），并与同一去抖窗口内的镜像变更合并为同一批次卡片。
@@ -56,11 +57,19 @@ export FEISHU_WEBHOOK_SECRET="<secret>"
 
 ### 常驻监听与本地演练
 
-本地 Dry-Run 模式将变更明细与总览快照以结构化 JSON 预览输出到标准输出，不要求飞书凭据，也不会写入或锁定状态文件：
+`watch --dry-run` 将变更明细以文本形式写到标准输出，启用启动总览时还会输出 JSON 快照。演练无需飞书凭据，仅读取已有状态文件。
 
 ```bash
 ./bin/kube-image-watch watch --config configs/example.yaml --dry-run
 ```
+
+例如，`apps/Deployment/api` 从 1 个副本缩至 0，随后在去抖窗口内恢复到 3 个期望副本。飞书卡片和演练输出都会保留这次缩容，并显示生成通知时的期望副本数。
+
+```text
+- apps/Deployment/api | ScaledToZero | desired replicas: 1 -> 0 | recovered desired replicas: 3
+```
+
+如果投递失败期间合并了同一目标更早的缩零事件，`earlier transitions` 会显示合并的次数。
 
 正式常驻监听：
 

@@ -35,6 +35,359 @@ const (
 	digC = "sha256:cccc000000000000000000000000000000000000000000000000000000000003"
 )
 
+func TestScaleToZero(t *testing.T) {
+	ctx := t.Context()
+	fc := clocktest.NewFakeClock(time.Now())
+	key := model.WorkloadKey{Namespace: "apps", Kind: model.KindDeployment, Name: "api"}
+	up := singleCtrWorkload(key, "u1", "app:v1", []string{digA}, 1, 1, 1)
+	zero := singleCtrWorkload(key, "u1", "app:v1", nil, 0, 0, 0)
+	src := newFakeWorkloadSource([]model.WorkloadSnapshot{up}, nil)
+	rec := newRecordingNotifier()
+	store := &faultInjectableStore{}
+	coord := startTestCoordinator(ctx, t, fc, src, rec, store, []config.TargetRule{{Namespace: key.Namespace}}, 5, false)
+
+	zero.Generation = 2
+	src.emitScaleToZero(zero, 2, 1)
+	src.Emit(zero)
+	require.NoError(t, coord.Sync(ctx))
+	require.Equal(t, 1, coord.Snapshot().NotifierHealth.PendingChanges)
+	fc.Advance(10 * time.Second)
+	require.NoError(t, coord.WaitIdle(ctx))
+	pages := rec.SentPages()
+	require.Len(t, pages, 1)
+	require.Len(t, pages[0].Items, 1)
+	card := feishu.RenderChangeCard(pages[0], "")
+	assert.Contains(t, card.Header.Title.Content, "缩容至 0")
+	assert.Contains(t, card.Body.Elements[0].Content, key.String())
+	assert.Contains(t, card.Body.Elements[0].Content, "1 → 0")
+	src.emitScaleToZero(zero, 2, 1)
+	require.NoError(t, coord.Sync(ctx))
+	assert.Zero(t, coord.Snapshot().NotifierHealth.PendingChanges)
+	saved, ok := store.Latest()
+	require.True(t, ok)
+	assert.Equal(t, []string{digA}, saved.Workloads[0].Containers[0].LastKnownDigests)
+}
+
+func TestScaleToZeroRetryAfterRecovery(t *testing.T) {
+	ctx := t.Context()
+	fc := clocktest.NewFakeClock(time.Now())
+	key := model.WorkloadKey{Namespace: "apps", Kind: model.KindStatefulSet, Name: "db"}
+	zero := singleCtrWorkload(key, "u1", "app:v1", nil, 0, 0, 0)
+	up := singleCtrWorkload(key, "u1", "app:v1", []string{digA}, 3, 3, 3)
+	src := newFakeWorkloadSource([]model.WorkloadSnapshot{zero}, nil)
+	rec := newRecordingNotifier()
+	coord := startTestCoordinator(ctx, t, fc, src, rec, state.NewNoopStore(), []config.TargetRule{{Namespace: key.Namespace}}, 5, true)
+	assert.Zero(t, coord.Snapshot().NotifierHealth.PendingChanges)
+
+	// Readiness and partitioned rollout targets may drop to zero without scaling down.
+	src.Emit(up)
+	partitioned := singleCtrWorkload(key, "u1", "app:v1", nil, 2, 0, 0)
+	partitioned.TargetDesiredReplicas = 0
+	src.Emit(partitioned)
+	require.NoError(t, coord.Sync(ctx))
+	assert.Zero(t, coord.Snapshot().NotifierHealth.PendingChanges)
+
+	// The cached snapshot has already recovered by the time the callback runs.
+	src.emitScaleToZero(up, 4, 2)
+	rec.SetHook(func(model.ChangePage) error { return &notify.DeliveryError{Kind: notify.DeliveryRetryableUncertain} })
+	require.NoError(t, coord.Sync(ctx))
+	fc.Advance(10 * time.Second)
+	require.NoError(t, coord.WaitIdle(ctx))
+	require.Len(t, rec.AttemptedPages(), 1)
+
+	zero.Generation = 6
+	src.emitScaleToZero(zero, 6, 3)
+	src.Emit(up)
+	require.NoError(t, coord.Sync(ctx))
+	assert.Equal(t, 2, coord.Snapshot().NotifierHealth.PendingChanges)
+	rec.SetHook(nil)
+	fc.Advance(5 * time.Second)
+	require.NoError(t, coord.WaitIdle(ctx))
+	require.Len(t, rec.SentPages(), 1)
+	assert.Equal(t, rec.AttemptedPages()[0].Items, rec.SentPages()[0].Items)
+	assert.Equal(t, int32(2), rec.SentPages()[0].Items[0].OldDesiredReplicas)
+	assert.Equal(t, 1, coord.Snapshot().NotifierHealth.PendingChanges)
+	fc.Advance(10 * time.Second)
+	require.NoError(t, coord.WaitIdle(ctx))
+	pages := rec.SentPages()
+	require.Len(t, pages, 2)
+	require.Len(t, pages[1].Items, 1)
+	assert.Equal(t, int32(3), pages[1].Items[0].OldDesiredReplicas)
+	assert.Contains(t, feishu.RenderChangeCard(pages[1], "").Body.Elements[0].Content, "恢复至 `3`")
+	assert.Zero(t, coord.Snapshot().NotifierHealth.PendingChanges)
+}
+
+func TestScaleToZeroPersistedRecovery(t *testing.T) {
+	var fc *clocktest.FakeClock
+	key := model.WorkloadKey{Namespace: "apps", Kind: model.KindDeployment, Name: "api"}
+	up := singleCtrWorkload(key, "u1", "app:v1", []string{digA}, 2, 2, 2)
+	zero := singleCtrWorkload(key, "u1", "app:v1", nil, 0, 0, 0)
+	zero.Generation = 2
+	store := &faultInjectableStore{}
+	rec := newRecordingNotifier()
+	start := func(ctx context.Context, snap model.WorkloadSnapshot) *tracker.Coordinator {
+		fc = clocktest.NewFakeClock(time.Now())
+		src := newFakeWorkloadSource([]model.WorkloadSnapshot{snap}, nil)
+		return startTestCoordinator(ctx, t, fc, src, rec, store, []config.TargetRule{{Namespace: key.Namespace}}, 5, true)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	start(ctx, up)
+	stop()
+
+	ctx, stop = context.WithCancel(t.Context())
+	rec.SetHook(func(model.ChangePage) error { return &notify.DeliveryError{Kind: notify.DeliveryRetryableDefinite} })
+	coord := start(ctx, zero)
+	fc.Advance(10 * time.Second)
+	require.NoError(t, coord.WaitIdle(ctx))
+	require.Len(t, rec.AttemptedPages(), 1)
+	stop()
+
+	// A restart after recovery still owes the failed notification exactly once.
+	ctx, stop = context.WithCancel(t.Context())
+	rec.SetHook(nil)
+	coord = start(ctx, up)
+	fc.Advance(10 * time.Second)
+	require.NoError(t, coord.WaitIdle(ctx))
+	require.Len(t, rec.SentPages(), 1)
+	assert.Equal(t, int32(2), rec.SentPages()[0].Items[0].OldDesiredReplicas)
+	assert.Equal(t, up.DesiredReplicas, rec.SentPages()[0].Items[0].Workload.DesiredReplicas)
+	stop()
+
+	zero.UID = "replacement"
+	coord = start(t.Context(), zero)
+	assert.Zero(t, coord.Snapshot().NotifierHealth.PendingChanges)
+}
+
+func TestScaleToZeroBufferedCallbacks(t *testing.T) {
+	key := model.WorkloadKey{Namespace: "apps", Kind: model.KindDeployment, Name: "api"}
+	rules := []config.TargetRule{{Namespace: key.Namespace}}
+	up := singleCtrWorkload(key, "u1", "app:v1", nil, 1, 0, 0)
+	zero := singleCtrWorkload(key, "u1", "app:v1", nil, 0, 0, 0)
+	zero.Generation = 2
+	for _, tc := range []struct {
+		name       string
+		generation int64
+		previous   map[int64]int32
+	}{
+		{"once", 3, map[int64]int32{2: 1}},
+		{"twice", 5, map[int64]int32{2: 1, 4: 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := clocktest.NewFakeClock(time.Now())
+			store := &faultInjectableStore{}
+			rec := newRecordingNotifier()
+			ctx, stop := context.WithCancel(t.Context())
+			startTestCoordinator(ctx, t, fc, newFakeWorkloadSource([]model.WorkloadSnapshot{up}, nil), rec, store, rules, 5, true)
+			stop()
+
+			current := singleCtrWorkload(key, "u1", "app:v2", nil, 0, 0, 0)
+			current.Generation = tc.generation
+			src := newFakeWorkloadSource([]model.WorkloadSnapshot{current}, nil)
+			src.emitScaleToZero(zero, 2, 1)
+			if tc.generation == 5 {
+				recovered := singleCtrWorkload(key, "u1", "app:v1", nil, 3, 0, 0)
+				recovered.Generation = 3
+				src.Emit(recovered)
+				again := zero
+				again.Generation = 4
+				src.emitScaleToZero(again, 4, 3)
+			}
+			src.Emit(current)
+
+			cfg := config.DefaultConfig()
+			cfg.Cluster.Name = "test-cluster"
+			cfg.Targets = rules
+			cfg.Tracker.NotifyWorkloadLifecycle = true
+			cfg.Tracker.DebounceWindow = 0
+			m, err := matcher.New(rules)
+			require.NoError(t, err)
+			src.SetMatcher(m)
+			coord, err := tracker.NewCoordinator(tracker.Options{
+				ClusterIdentity:    model.ClusterIdentity{Name: cfg.Cluster.Name, APIServer: "https://127.0.0.1:6443"},
+				TargetsFingerprint: cfg.TargetsFingerprint(), TrackerCfg: cfg.Tracker, MaxPagesPerFlush: 5,
+				Matcher: m, Source: src, Notifier: rec, StateStore: store, Clock: fc,
+			})
+			require.NoError(t, err)
+			require.NoError(t, coord.Bootstrap(t.Context()))
+			go func() { _ = coord.Run(t.Context()) }()
+			require.NoError(t, coord.WaitIdle(t.Context()))
+			pages := rec.SentPages()
+			require.Len(t, pages, 1)
+			require.Len(t, pages[0].Items, len(tc.previous)+1)
+			previous := make(map[int64]int32)
+			var images []string
+			for _, item := range pages[0].Items {
+				switch item.Kind {
+				case model.ChangeScaledToZero:
+					previous[item.Workload.Generation] = item.OldDesiredReplicas
+				case model.ChangeSpecUpdated:
+					images = append(images, item.NewSpecImage)
+				default:
+					t.Fatalf("unexpected change %v", item.Kind)
+				}
+			}
+			assert.Equal(t, tc.previous, previous)
+			assert.Equal(t, []string{"app:v2"}, images)
+			assert.Zero(t, coord.Snapshot().NotifierHealth.PendingChanges)
+		})
+	}
+}
+
+func TestScaleToZeroSilentSnapshot(t *testing.T) {
+	key := model.WorkloadKey{Namespace: "apps", Kind: model.KindStatefulSet, Name: "db"}
+	rules := []config.TargetRule{{Namespace: key.Namespace}}
+	up := singleCtrWorkload(key, "u1", "app:v1", nil, 2, 0, 0)
+	for _, tc := range []struct {
+		name                            string
+		restart, uncertain, replacement bool
+		want                            []int64
+	}{
+		{name: "restart before callback", restart: true, want: []int64{2}},
+		{name: "callback arrives", want: []int64{2}},
+		{name: "older uncertain delivery", restart: true, uncertain: true, want: []int64{2, 4}},
+		{name: "replacement starts at zero", restart: true, replacement: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			fc := clocktest.NewFakeClock(time.Now())
+			store := &faultInjectableStore{}
+			rec := newRecordingNotifier()
+			src := newFakeWorkloadSource([]model.WorkloadSnapshot{up}, nil)
+			coord := startTestCoordinator(ctx, t, fc, src, rec, store, rules, 5, true)
+			zero := singleCtrWorkload(key, "u1", "app:v1", nil, 0, 0, 0)
+			zero.Generation = 2
+			previous := up.DesiredReplicas
+			if tc.uncertain {
+				rec.SetHook(func(model.ChangePage) error { return &notify.DeliveryError{Kind: notify.DeliveryRetryableUncertain} })
+				src.emitScaleToZero(zero, 2, previous)
+				require.NoError(t, coord.Sync(ctx))
+				fc.Advance(10 * time.Second)
+				require.NoError(t, coord.WaitIdle(ctx))
+				require.Len(t, rec.AttemptedPages(), 1)
+				recovered := singleCtrWorkload(key, "u1", "app:v1", nil, 3, 0, 0)
+				recovered.Generation = 3
+				src.Emit(recovered)
+				require.NoError(t, coord.Sync(ctx))
+				previous = recovered.DesiredReplicas
+				zero.Generation = 4
+			}
+			if tc.replacement {
+				zero.UID = "u2"
+				zero.Generation = 1
+				previous = 0
+			}
+			// Force a save even when the replica marker must stay positive.
+			zero.DisplayName = "updated"
+			src.Emit(zero)
+			require.NoError(t, coord.Sync(ctx))
+			saved, ok := store.Latest()
+			require.True(t, ok)
+			require.Len(t, saved.Workloads, 1)
+			assert.Equal(t, zero.DisplayName, saved.Workloads[0].DisplayName)
+			assert.Equal(t, zero.UID, saved.Workloads[0].UID)
+			assert.Equal(t, previous, saved.Workloads[0].DesiredReplicas)
+			if tc.uncertain {
+				require.Len(t, saved.PendingScaleDowns, 1)
+				assert.Equal(t, int64(2), saved.PendingScaleDowns[0].Generation)
+			} else {
+				assert.Empty(t, saved.PendingScaleDowns)
+			}
+
+			if tc.restart {
+				stop()
+				rec.SetHook(nil)
+				fc = clocktest.NewFakeClock(time.Now())
+				src = newFakeWorkloadSource([]model.WorkloadSnapshot{zero}, nil)
+				coord = startTestCoordinator(t.Context(), t, fc, src, rec, store, rules, 5, true)
+			} else {
+				src.emitScaleToZero(zero, 2, previous)
+				require.NoError(t, coord.Sync(ctx))
+				saved, ok = store.Latest()
+				require.True(t, ok)
+				assert.Zero(t, saved.Workloads[0].DesiredReplicas)
+				require.Len(t, saved.PendingScaleDowns, 1)
+				assert.Equal(t, int64(2), saved.PendingScaleDowns[0].Generation)
+			}
+			fc.Advance(10 * time.Second)
+			require.NoError(t, coord.WaitIdle(t.Context()))
+			var generations []int64
+			for _, page := range rec.SentPages() {
+				for _, item := range page.Items {
+					require.Equal(t, model.ChangeScaledToZero, item.Kind)
+					generations = append(generations, item.Workload.Generation)
+				}
+			}
+			assert.ElementsMatch(t, tc.want, generations)
+			assert.Zero(t, coord.Snapshot().NotifierHealth.PendingChanges)
+		})
+	}
+}
+
+type newestFirstNotifier struct{ *recordingNotifier }
+
+func (n newestFirstNotifier) BuildChangePages(batch model.ChangeBatch, maxPages int) ([]model.ChangePage, bool, error) {
+	batch.Items = batch.Items[len(batch.Items)-1:]
+	return n.recordingNotifier.BuildChangePages(batch, maxPages)
+}
+
+func TestScaleToZeroCommitsOnlyRenderedGeneration(t *testing.T) {
+	ctx := t.Context()
+	fc := clocktest.NewFakeClock(time.Now())
+	key := model.WorkloadKey{Namespace: "apps", Kind: model.KindDeployment, Name: "api"}
+	up := singleCtrWorkload(key, "u1", "app:v1", nil, 1, 0, 0)
+	src := newFakeWorkloadSource([]model.WorkloadSnapshot{up}, nil)
+	rec := newestFirstNotifier{newRecordingNotifier()}
+	coord := startTestCoordinator(ctx, t, fc, src, rec, state.NewNoopStore(), []config.TargetRule{{Namespace: key.Namespace}}, 1, true)
+	src.emitScaleToZero(up, 2, 1)
+	src.emitScaleToZero(up, 4, 2)
+	require.NoError(t, coord.Sync(ctx))
+	for range 2 {
+		fc.Advance(10 * time.Second)
+		require.NoError(t, coord.WaitIdle(ctx))
+	}
+	pages := rec.SentPages()
+	require.Len(t, pages, 2)
+	assert.Equal(t, int64(4), pages[0].Items[0].Workload.Generation)
+	assert.Equal(t, int64(2), pages[1].Items[0].Workload.Generation)
+	assert.Zero(t, coord.Snapshot().NotifierHealth.PendingChanges)
+}
+
+func TestScaleToZeroLegacyStateAndOutage(t *testing.T) {
+	ctx := t.Context()
+	fc := clocktest.NewFakeClock(time.Now())
+	key := model.WorkloadKey{Namespace: "apps", Kind: model.KindDeployment, Name: "api"}
+	up := singleCtrWorkload(key, "u1", "app:v1", nil, 1, 0, 0)
+	src := newFakeWorkloadSource([]model.WorkloadSnapshot{up}, nil)
+	store := &faultInjectableStore{}
+	require.NoError(t, store.Save(ctx, model.PersistedState{
+		SchemaVersion: 1, Cluster: model.ClusterIdentity{Name: "test-cluster", APIServer: "https://127.0.0.1:6443"},
+		Workloads: []model.WorkloadBaseline{{Key: key, UID: up.UID}},
+	}))
+	rec := newRecordingNotifier()
+	coord := startTestCoordinator(ctx, t, fc, src, rec, store, []config.TargetRule{{Namespace: key.Namespace}}, 5, true)
+	assert.Zero(t, coord.Snapshot().NotifierHealth.PendingChanges)
+	baseline, ok := store.Latest()
+	require.True(t, ok)
+	assert.Equal(t, int32(1), baseline.Workloads[0].DesiredReplicas)
+	rec.SetHook(func(model.ChangePage) error { return &notify.DeliveryError{Kind: notify.DeliveryRetryableDefinite} })
+	src.emitScaleToZero(up, 2, 1)
+	require.NoError(t, coord.Sync(ctx))
+	fc.Advance(10 * time.Second)
+	require.NoError(t, coord.WaitIdle(ctx))
+	src.emitScaleToZero(up, 4, 1)
+	src.emitScaleToZero(up, 6, 3)
+	require.NoError(t, coord.Sync(ctx))
+	rec.SetHook(nil)
+	fc.Advance(5 * time.Second)
+	require.NoError(t, coord.WaitIdle(ctx))
+	pages := rec.SentPages()
+	require.Len(t, pages, 1)
+	require.Len(t, pages[0].Items, 1)
+	assert.Equal(t, int32(3), pages[0].Items[0].OldDesiredReplicas)
+	assert.Equal(t, 2, pages[0].Items[0].EarlierScaleDowns)
+}
+
 func TestInWindowRollbackCancelsNotification(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1362,6 +1715,13 @@ func (f *fakeWorkloadSource) HealthSnapshot(now time.Time) kube.HealthSnapshot {
 		SyncStatus:     model.SyncStatusSynced,
 		APIReachable:   true,
 		LastAPIProbeAt: now,
+	}
+}
+
+func (f *fakeWorkloadSource) emitScaleToZero(current model.WorkloadSnapshot, generation int64, previous int32) {
+	f.ch <- kube.WorkloadUpdateEvent{
+		Key: current.Key, Exists: true, Snapshot: &current,
+		ScaleToZero: &model.ScaleToZero{Key: current.Key, UID: current.UID, Generation: generation, PreviousReplicas: previous},
 	}
 }
 

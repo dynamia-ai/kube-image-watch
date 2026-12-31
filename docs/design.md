@@ -9,8 +9,8 @@
 - 监听指定集群中配置的目标 Workload（`Deployment`、`DaemonSet`、`StatefulSet`）及其指定容器的镜像变更，并支持可选监听指定命名空间的 Helm Release（Chart 版本与 Revision）变更。
 - 同时支持集群外（指定 `kubeconfig` 与 `context`，例如 `gpu-staging`）和集群内（`InCluster` ServiceAccount）两种运行模式；允许单独监控镜像、单独监控 Helm Release 或同时监控两者。
 - 快照同时表达 **Workload 期望声明的镜像** 与 **所属活跃 Pod 的实际运行分布**（含旧版本与分区更新中的副本），以及 **Helm Release 最新收敛版本与当前生效 `deployed` 版本**，避免在发布未完成、镜像拉取失败或 `helm upgrade` 失败时误导测试人员。
-- 变更检测同时识别 **Workload Spec 镜像引用变更**、**同 Tag（如 `:latest`、`-dev`）目标 revision 运行态摘要（`imageID` digest）变更** 与 **Helm Release Chart / Revision / Failed 状态变更**，同时抑制扩缩容、非镜像配置变更、同摘要 Pod 重启、Helm `pending-*` 暂态和历史 revision 自动清理噪声。
-- 同一去抖窗口内观测到的多项净变更（例如一次 `helm upgrade` 同时更新 Chart 版本与容器镜像）自动合并为同一批次发送，通过飞书自定义机器人发送 Card JSON 2.0 卡片（支持 HMAC-SHA256 加签、20 KB 载荷上限控制与按变更项分页）。
+- 服务监控 Workload 的镜像引用、同 Tag 目标 revision 的运行态摘要和 Helm Release 的 Chart、Revision 与失败状态。已监控的 Deployment 或 StatefulSet 期望副本数从正数降至 0 时，默认发出告警。普通扩缩容、同摘要 Pod 重启、Helm `pending-*` 暂态和历史 revision 自动清理保持静默。
+- 同一去抖窗口内观测到的缩容至 0 事件与其他净变更（例如一次 `helm upgrade` 同时更新 Chart 版本与容器镜像）自动合并为同一批次发送，通过飞书自定义机器人发送 Card JSON 2.0 卡片（支持 HMAC-SHA256 加签、20 KB 载荷上限控制与按变更项分页）。
 - 提供当前监控服务镜像与 Helm Release 版本总览能力（CLI `snapshot`、只读 HTTP 接口、可选启动或每日定时总览）。
 
 ### 非目标与边界
@@ -81,8 +81,8 @@ internal/tracker (Single-Goroutine State Coordinator)
   │  1. 启动屏障：等待全部必需缓存同步 → 构建全量初始快照 → 恢复或静默建基线
   │  2. 更新 observed 快照（含运行分布）
   │  3. 按容器计算 notified -> observed 目标变更，执行静默首摘要锁存与安全子集收敛
-  │  4. 去抖聚合 (debounce + maxWait) 生成不可变 ChangeBatch（按容器切页，每页含独立 CommitPlan）
-  │  5. 区分“送达结果未知”与“确定未送达”失败；仅按已成功页的 CommitPlan 推进对应容器基线
+  │  4. 去抖聚合 (debounce + maxWait) 生成不可变 ChangeBatch（按变更项切页，每页含独立 CommitPlan）
+  │  5. 区分送达结果未知与确定未送达，仅提交成功页对应的基线和缩容事件
   ├──────────────────────────────────┐
   ▼ (异步单通道后台投递，不阻塞状态循环)    ▼
 internal/notify                     internal/state
@@ -129,7 +129,7 @@ kube-image-watch/
 
 ```go
 // Notifier 定义通知渠道边界。
-// BuildChangePages 按渠道载荷上限将变更拆为不可变分页（最小粒度为单条容器变更或 Workload 生命周期项），
+// BuildChangePages 按渠道载荷上限将变更拆为不可变分页，最小单位为单条容器、生命周期、缩容至 0 或 Helm 变更。
 // SendChangePage 每次仅执行单页单次发送，由 tracker 统一负责按页提交、限流结果处理与重试策略。
 type Notifier interface {
     Name() string
@@ -319,19 +319,31 @@ type ContainerBaseline struct {
 }
 
 type WorkloadBaseline struct {
-    Key         WorkloadKey         `json:"key"`
-    DisplayName string              `json:"displayName,omitempty"`
-    UID         string              `json:"uid"`
-    Containers  []ContainerBaseline `json:"containers"` // 按 (IsInit, Name) 稳定排序
+    DesiredReplicas int32               `json:"desiredReplicas,omitempty"`
+    Key             WorkloadKey         `json:"key"`
+    DisplayName     string              `json:"displayName,omitempty"`
+    UID             string              `json:"uid"`
+    Containers      []ContainerBaseline `json:"containers"` // 按 (IsInit, Name) 稳定排序
+}
+
+type ScaleToZero struct {
+    Key              WorkloadKey `json:"key"`
+    UID              string      `json:"uid"`
+    Generation       int64       `json:"generation"`
+    DisplayName      string      `json:"displayName,omitempty"`
+    PreviousReplicas int32       `json:"previousReplicas"`
+    EarlierCount     int         `json:"earlierCount,omitempty"`
 }
 
 type PersistedState struct {
+    PendingScaleDowns  []ScaleToZero         `json:"pendingScaleDowns,omitempty"`
     SchemaVersion      int                   `json:"schemaVersion"`
     Cluster            ClusterIdentity       `json:"cluster"`
     TargetsFingerprint string                `json:"targetsFingerprint"` // 规范化 targets 与 helmTargets 配置的 SHA-256，用于识别规则变更
     UpdatedAt          time.Time             `json:"updatedAt"`
     Workloads          []WorkloadBaseline    `json:"workloads"`               // 按 (Namespace, Kind, Name) 稳定排序
     HelmReleases       []HelmReleaseBaseline `json:"helmReleases,omitempty"`  // 按 (Namespace, Name) 稳定排序
+    HelmTargets        []HelmTargetSelection `json:"helmTargets"`
 }
 ```
 
@@ -404,12 +416,19 @@ Informer 在多个资源（`Deployment`、`ReplicaSet`、`DaemonSet`、`Controll
    - **持久化恢复（`state.file` 存在）**：校验 `schemaVersion == 1` 与 `ClusterIdentity`（不匹配则直接报错退出）。加载历史 `notified` 基线后：
      - 静默剔除不再匹配当前 `targets` 规则的旧 Workload，不报 `WorkloadRemoved`；
      - 若 `targetsFingerprint` 发生变化，对当前规则下新匹配到的未知 Workload 按冷启动规则静默建立基线（含 `AwaitingFirstDigest = (len(c.TargetDigests) == 0)`），不报 `WorkloadAdded`；
+     - 恢复待发的 `pendingScaleDowns`。同一 UID 上次保存的 `desiredReplicas` 为正数、启动时为 0 时，也记一次缩容。旧版状态文件缺少副本数时，静默记录当前值。停机期间发生且已恢复的缩容无法从两次快照推断。
      - 随后将 `notified` 与步骤 2 构建的完整初始 `observed` 执行标准差异计算，通知仍可见的净差异（停机期间发生并回退的中间版本无法恢复）。
 4. **开启实时监听与可选总览**：基线建立完成后，`/readyz` 转为就绪（当所有必需流健康时返回 `200`），开始消费实时 Informer 事件；若 `notifyOnStartup: true`，通过共享限流器异步发送一次当前版本总览卡片（与变更基线解耦）。
 
 ### 按容器状态基线、UID 重建与安全子集收敛规则
 
 `tracker` 维护内存中的 `observed` 与 `notified`，全部状态读写由单个协调协程串行执行。
+
+#### 缩容至 0 的判定
+
+Informer 每次更新 `Deployment` 或 `StatefulSet` 时，比较新旧对象的 `spec.replicas`（缺省为 1）。两个对象须具有相同 UID，均匹配监控规则且均未进入删除流程。期望副本数从正数变为 0 即记录 `ScaledToZero`，与镜像、Helm 变更和 `notifyWorkloadLifecycle` 开关无关。首次观测即为 0、滚动升级时仅就绪数降为 0、DaemonSet 可调度节点数降为 0 均不触发此告警。
+
+协调协程按 Workload 键、UID 和 `generation` 去重。即使缓存中的快照已显示恢复，更新回调中的新旧对象仍能证明发生过缩容。恢复后再次缩至 0 会产生新的事件。
 
 #### 变更判定规则（逐 Workload、逐容器）
 
@@ -424,7 +443,7 @@ Informer 在多个资源（`Deployment`、`ReplicaSet`、`DaemonSet`、`Controll
 3. **容器变更判定与安全子集收敛**：
    - `old.SpecImage != new.SpecImage` → 触发 **`SpecUpdated`**。
    - `old.SpecImage == new.SpecImage` 时，检查 `new.TargetDigests`：
-     - 若 `len(new.TargetDigests) == 0`（拉取中、重启中或缩容到 0）：**不触发变更，且保持 `old.LastKnownDigests` 与 `old.AwaitingFirstDigest` 不变**。
+     - 若 `len(new.TargetDigests) == 0`（拉取中、重启中或缩容至 0），跳过 `DigestUpdated`，保留 `old.LastKnownDigests` 与 `old.AwaitingFirstDigest`。
      - 若 `old.AwaitingFirstDigest == true` 且 `len(new.TargetDigests) > 0`：**静默首摘要锁存**——直接设置 `old.LastKnownDigests = new.TargetDigests`、`old.AwaitingFirstDigest = false` 并触发落盘，**不发送通知**。
      - 若 `old.AwaitingFirstDigest == false` 且 `len(new.TargetDigests) > 0`：
        - **出现未在 `old.LastKnownDigests` 中的新摘要**（例如 `{a} -> {b}`、`{a} -> {a,b}`、`{a,b} -> {b,c}`）：触发 **`DigestUpdated`**。
@@ -437,9 +456,10 @@ Informer 在多个资源（`Deployment`、`ReplicaSet`、`DaemonSet`、`Controll
 
 #### 按容器切页与按页部分提交
 
-- 变更通知**以单条容器变更（或 Workload 生命周期项）为最小切页单元**，按飞书 18 KiB 载荷上限打包为多页不可变 `ChangePage`（同一 Workload 多个容器优先同页，超长 Workload 自动跨页拆出，**绝不截断丢弃容器变更**）。每页附带仅覆盖该页可见条目的 **`CommitPlan`**（同时记录生成该条目时该容器的 `IsCompleteObservation` 标志）。
+- 变更通知**以单条容器变更、Workload 生命周期项、缩容至 0 事件或 Helm 变更为最小切页单元**，按飞书 18 KiB 载荷上限打包为多页不可变 `ChangePage`（同一 Workload 多个容器优先同页，超长 Workload 自动跨页拆出，**绝不截断丢弃容器变更**）。每页附带仅覆盖该页可见条目的 **`CommitPlan`**（同时记录生成该条目时该容器的 `IsCompleteObservation` 标志）。
 - 单轮 flush 最多连续发送 `maxChangePagesPerFlush` 页（默认 `5` 页）；超出页数的剩余变更保留未提交状态，在下一轮继续发送，确保每一条容器变更都能严格对应到一张成功投递的卡片页。
-- 每页发送成功后，**仅按该页的 `CommitPlan` 推进对应容器的 `notified`**（使用发卡时点该容器快照）：
+- 每页发送成功后，仅提交该页 `CommitPlan` 中的变更。
+  - `ScaledToZero` 按 Workload 键、UID 和 `generation` 移除对应待发事件，容器和 Helm 基线各自独立提交。
   - 未出现在该页中的其他服务或同服务未变更容器的 `notified`（特别是 `LastKnownDigests` 与 `AwaitingFirstDigest`）**完全不动**。
   - `SpecUpdated` / `ContainerAdded` / `WorkloadAdded` 提交时写入新 `SpecImage` 与 `LastKnownDigests = sent.TargetDigests`，仅当 `len(sent.TargetDigests) == 0` 时置 `AwaitingFirstDigest = true`（Spec 已变化，旧 Spec 摘要不再适用）。
   - `DigestUpdated` 提交时遵循与静默收窄一致的**“采样完整才能移除旧摘要”统一不变式**：
@@ -448,18 +468,19 @@ Informer 在多个资源（`Deployment`、`ReplicaSet`、`DaemonSet`、`Controll
 
 #### 去抖聚合、单层重试与送达不确定性处理
 
-- **去抖与最大等待**：当 `notified` 与 `observed` 存在净差异且当前无在途投递时，记录 `firstDirtyAt` 并重置 `debounceTimer`（默认 `10s`），触发时刻受 `firstDirtyAt + maxWait`（默认 `30s`）封顶。到期时重算净差异；若窗口内已回退（`v1 -> v2 -> v1`）则净差异为空，取消发送。
+- **去抖与最大等待**。出现净差异或待发缩容事件且当前无在途投递时，记录 `firstDirtyAt` 并重置 `debounceTimer`（默认 `10s`），最迟在 `firstDirtyAt + maxWait`（默认 `30s`）触发。到期重算净差异，并带上待发缩容事件。例如窗口内镜像从 `v1` 变为 `v2` 又回到 `v1` 时省略镜像变更，期望副本从 1 降至 0 又恢复到 3 时仍发送缩容告警。
 - **异步后台投递（不阻塞状态循环）**：同一时刻最多 1 轮在途投递在后台 goroutine 顺序发页；投递期间协调协程持续处理 Informer 更新、刷新 `observed` 与服务 `/api/v1/snapshot`。每完成一页即回报协调协程做增量提交。
 - **单层重试与四类投递结果**：
   - `feishu.Client.SendChangePage` 每次调用仅执行 **1 次 HTTP 请求**（通过共享双窗口限流器排队），内部不做退避循环，由 `tracker` 统一掌控重试（一次性 CLI 命令 `snapshot --notify` 在命令层对可重试错误最多重试 3 次）。
   - 发送结果分为四类：
     1. `Success`：立即提交该页 `CommitPlan` 并落盘。
     2. `ErrorRetryableUncertain`（**送达结果未知**：请求已发出后的网络超时、连接中断/EOF，以及所有无法证明业务拒收的 HTTP `5xx` 响应，包括 `500`/`502`/`503`/`504`）：飞书群**可能已收到该页卡片**。将该页锁定为不可变的 **`pendingUncertainPage`**（保留原 `BatchID`、`PageIndex` 与原 `CommitPlan`），按指数退避（`5s -> 15s -> 30s -> 60s -> 300s` 上限）重发**该不可变页**（页脚标 `重试 #N`，且每次 HTTP 尝试使用当前时间重新生成 `timestamp` 和 `sign`，避免长时间退避后重用已过期的签名），**不因退避期间集群回滚而丢弃该页**。**粘性保持规则**：一页一旦进入 `pendingUncertainPage`，即使后续重试遇到建连/DNS 失败或 `11232` 等 `ErrorRetryableDefinite` 错误，仍**必须继续保留**该不可变待确认页（因为首次请求仍可能已送达），仅在收到明确的 `Success`（提交基线）或 `ErrorPermanentConfig` 时退出。待该页确认送达并提交基线（如 `v2`）后，协调协程立刻基于最新 `observed`（如 `v1`）重算净差异，接着发出 `v2 -> v1` 回滚卡，确保飞书群最终收敛到真实运行版本而非停留在错误版本。
-    3. `ErrorRetryableDefinite`（**确定未送达**：仅限于可明确证明飞书未入群的错误，即发出请求前的 DNS/TCP/TLS 建连失败、HTTP `429` 或飞书 JSON 业务限流码 `11232`）：若当前无 `pendingUncertainPage`，飞书确定未接收该页，按指数退避重试时基于最新 `notified -> observed` 重算净差异（若未变化则复用原 `BatchID` 并递增 `Attempt`，若已回滚至原基线则自动取消）；若当前正在重试已锁定的 `pendingUncertainPage`，则遵守上述粘性规则继续保留该页重试。
+    3. `ErrorRetryableDefinite`（**确定未送达**：仅限于可明确证明飞书未入群的错误，即发出请求前的 DNS/TCP/TLS 建连失败、HTTP `429` 或飞书 JSON 业务限流码 `11232`）：若当前无 `pendingUncertainPage`，飞书确定未接收该页，按指数退避重试时基于最新 `notified -> observed` 重算净差异（若未变化则复用原 `BatchID` 并递增 `Attempt`，若已回滚至原基线且无待发缩容事件则自动取消）；若当前正在重试已锁定的 `pendingUncertainPage`，则遵守上述粘性规则继续保留该页重试。
     4. `ErrorPermanentConfig`（HTTP `4xx` 非 `429`、飞书配置/格式错误码 `19001`、`19021`、`19022`、`19024`、`9499`）：停止自动重试，输出 `ERROR` 日志并将 `NotifierHealth.State` 标记为 `config_error`（在 `/api/v1/snapshot` 可见），直到人工修复配置重启。
+- **投递失败期间的重复缩容**。同一 Workload 键再次缩至 0 时，可合并的待发项保留最近一次变更，并累计更早的次数。已经排入本轮分页队列、正在发送或等待确认的条目独立保留。
 - **交付语义与跨重启边界**：
   - 因飞书自定义机器人 Webhook 无幂等键，单进程运行期提供 **At-Least-Once** 投递语义，卡片页脚携带 `BatchID`（重试时带 `重试 #N`）供辨识。
-  - **跨重启明确边界**：`PersistedState`（v1）仅持久化已确认的 `Workloads` 基线，不持久化在途 `pendingUncertainPage` 与 `BatchID`（纯内存模式重启也不保留状态）。因此上述“超时后回滚收敛”保证限于同一运行进程生命周期内；若进程在飞书收件后尚未落盘即崩溃，重启后会以旧盘基线与当前集群比较：集群仍为新版时重发一次（At-Least-Once），集群已回滚至旧版时重启实例无法得知崩溃前曾发出新版卡片（如需重启对齐，可开启 `notifyOnStartup` 或手动执行 `snapshot --notify`）。
+  - **跨重启边界**。配置 `state.file` 后，v1 状态文件保存 Workload 和 Helm 基线、最近观测的期望副本数及待发缩容事件。`pendingUncertainPage` 和 `BatchID` 仅在内存中保留。若飞书收件后进程在提交落盘前崩溃，重启可能重复发送。若镜像已回滚至旧基线，重启时无法从快照识别此前发出的新版卡片，可通过 `notifyOnStartup` 或 `snapshot --notify` 对齐当前版本。
   - 若飞书发卡成功但本地 `state.file` 原子写入失败：内存中 `notified` 正常推进（避免常驻进程因磁盘故障持续刷屏），记录 `ERROR` 日志、在 `NotifierHealth.StateSaveError` 暴露故障，并在后续状态更新或后台周期刷盘时自动重存。
 
 ### 状态文件身份校验、规则变更与单写者策略
@@ -667,14 +688,15 @@ helmTargets:
 飞书自定义机器人限制**整个 HTTP 请求体不超过 20 KB**（包含 `timestamp`、`sign`、`msg_type` 与 `card`）。
 
 - 设定单请求安全上限 `MaxPayloadBytes = 18 * 1024`（18 KiB），以**包含签名占位字段在内的最终序列化 JSON 字节数**为准实时计量。
-- **变更卡片分页（按容器项切页，不截断丢弃）**：以单条容器变更（或 Workload 生命周期项）为最小单位贪心装箱，确保每页完整序列化载荷 `<= 18 KiB`；同一 Workload 多个容器优先放同页，超出时自然拆为多页（续页标题标明 Workload 与页码），每页携带独立 `CommitPlan`。单轮发送上限为 `maxChangePagesPerFlush` 页，余项留待下轮续发，避免丢弃任何容器变更或误标为已送达。
+- **变更卡片分页（按变更项切页）**：以单条容器变更、Workload 生命周期项、缩容至 0 事件或 Helm 变更为最小单位贪心装箱，确保每页完整序列化载荷 `<= 18 KiB`；同一 Workload 多个容器优先放同页，超出时自然拆为多页（续页标题标明 Workload 与页码），每页携带独立 `CommitPlan`。单轮发送上限为 `maxChangePagesPerFlush` 页，余项留待下轮续发，避免丢弃任何容器变更或误标为已送达。
 - **总览卡片分页（超限省略并附查询指引）**：按 `<= 18 KiB` 拆页，最多发送 `maxSummaryPages` 页；超出时在末页明确标注省略条数并提示使用 `kube-image-watch snapshot` 或 `/api/v1/snapshot` 查看完整清单。
 
 ### 镜像可读展示与 Card JSON 2.0 结构
 
 - 镜像精简规则：同仓库下精简展示 `<shortRepo>:<tag>` + 12 位短摘要（如 `example-org/gpu-scheduler:v1.2.0-rc1 (aaaa11112222)`）；若 registry 或 repository 路径发生变化则保留完整路径。
 - **变更卡片（`"schema": "2.0"` + `"body.elements"`）**：
-  - `header.template`：`orange`（含同 Tag 摘要变更、混跑或新版本等待异常）、`blue`（常规 Spec 变更）、`green`（仅新增服务）、`grey`（仅移除服务）。
+  - `header.template`：`orange`（含缩容至 0、同 Tag 摘要变更、混跑或新版本等待异常）、`blue`（常规 Spec 变更）、`green`（仅新增服务）、`grey`（仅移除服务）。
+  - `ScaledToZero` 卡片显示目标和期望副本变化（如 `1 → 0`）。生成通知时若同一 UID 的期望副本数已恢复为正数，卡片会注明该值。若合并了更早的缩容事件，还会注明次数。`watch --dry-run` 在文本中分别用 `recovered desired replicas` 和 `earlier transitions` 显示这两项。
   - 正文（`tag: "markdown"`）：逐项展示服务名、容器名、变更类型、旧版本 → 新版本、**目标版本就绪与实际运行分布**（旧版仍在 Ready 或目标版 `ImagePullBackOff` 一目了然）、Revision / Helm Release / 操作来源线索；页脚展示集群名、时间、页码与 `BatchID`（重试时标 `重试 #N`）。
 - **版本总览卡片**：使用 Card JSON 2.0 `table` 组件（或在文本较长需要换行展示多组运行分布时使用紧凑 `markdown`），列出每个被监控服务容器的期望版本、当前实际运行分布与异常等待原因。
 
@@ -724,6 +746,7 @@ helmTargets:
 |---|---|
 | **发布失败与分区更新分布可见**：单副本 Deployment 旧 Pod Ready，新镜像 `ImagePullBackOff`；或 StatefulSet 分区更新同时运行两版；以及普通 init 容器执行完毕 | CLI `snapshot`、HTTP `/api/v1/snapshot` 与飞书总览均明确展示期望版本、旧版本 Ready 数、目标版本 Ready 数及 `ImagePullBackOff` 原因；普通 init 容器显示“已执行”而非运行副本 |
 | **独立调试 Pod 隔离**：同命名空间存在无属主预览 Pod（如 `model-api-preview`）且镜像摘要不同 | 对应 Deployment 的快照与变更判定完全不受该预览 Pod 影响 |
+| **缩容至 0**。镜像与 Helm 版本保持不变，期望副本依次为 `1 → 0 → 3 → 0` | 分别记录 `1 → 0` 与 `3 → 0`。短时恢复保留告警，重复观测同一次缩容保持静默，仅就绪数归零保持静默 |
 | **乱序事件收敛与同 tag 重启**：同 tag（`:latest`）执行 `rollout restart`，以不同到达顺序交付 Workload、RS/ControllerRevision、Pod 更新 | 最终实际摘要变化时仅通知一次；相同摘要保持静默；改变缓存到达顺序不影响最终判断 |
 | **慢拉取防重复与窗口内回滚**：Spec 变更去抖期内新 Pod 未拉完，随后上报首摘要；以及去抖期内 `v1 -> v2 -> v1`；以及持续变更超过 `maxWait` | 慢拉取仅发 1 次通知，首摘要静默锁存不二次通知；窗口内回滚静默不发；持续变更在 `maxWait` 封顶发出 |
 | **跨服务提交隔离与采样完备性保护**：① A 已知 `a` 且暂缺摘要，B 成功发卡，随后 A 上报 `b`；② 双副本 `{a,b}` 中 `a` 副本重建缺样后仍拉回 `a`；③ 双副本 `{a,b}` 中 `a` 副本重建缺样同时 `b` 变为 `c`，发卡后 `a` 副本仍拉回 `a`；④ 确实缩容为 1 个 `b` 后再重新引入 `a` | ① B 提交不清除 A 基线，A 准确发出 `a → b`；② 重建期间延迟收窄，拉回 `a` 零误报；③ `c` 通知一次且因采样不完整基线并入为 `{a,b,c}`，`a` 拉起后静默收窄为 `{a,c}` 不再误报 `a`；④ 缩容后安全收窄至 `{b}`，后续再引入 `a` 准确通知 |

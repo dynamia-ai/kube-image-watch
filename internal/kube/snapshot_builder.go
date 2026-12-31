@@ -241,6 +241,13 @@ type ownedPod struct {
 	podReady    bool
 }
 
+func desiredReplicas(replicas *int32) int32 {
+	if replicas == nil {
+		return 1
+	}
+	return *replicas
+}
+
 func buildDeploymentSnapshot(
 	deploy *appsv1.Deployment,
 	rule matcher.MatchedRule,
@@ -248,10 +255,7 @@ func buildDeploymentSnapshot(
 	pods []*corev1.Pod,
 	observedAt time.Time,
 ) model.WorkloadSnapshot {
-	desired := int32(1)
-	if deploy.Spec.Replicas != nil {
-		desired = *deploy.Spec.Replicas
-	}
+	desired := desiredReplicas(deploy.Spec.Replicas)
 
 	ownedRSByUID := make(map[types.UID]*appsv1.ReplicaSet)
 	var matchingRS []*appsv1.ReplicaSet
@@ -402,10 +406,7 @@ func buildStatefulSetSnapshot(
 	pods []*corev1.Pod,
 	observedAt time.Time,
 ) model.WorkloadSnapshot {
-	desired := int32(1)
-	if sts.Spec.Replicas != nil {
-		desired = *sts.Spec.Replicas
-	}
+	desired := desiredReplicas(sts.Spec.Replicas)
 	targetDesired := desired
 	if (sts.Spec.UpdateStrategy.Type == "" || sts.Spec.UpdateStrategy.Type == appsv1.RollingUpdateStatefulSetStrategyType) &&
 		sts.Spec.UpdateStrategy.RollingUpdate != nil &&

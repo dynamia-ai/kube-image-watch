@@ -529,6 +529,58 @@ func TestStreamHealthMonitorErrorLoopShortConnAndStopNoGoroutineLeak(t *testing.
 	waitStructClosed(t, kube.WatchDoneChan(wBookmark))
 }
 
+func TestScaleToZeroWatcher(t *testing.T) {
+	ctx := t.Context()
+	const ns = "apps"
+	m, err := matcher.New([]config.TargetRule{{Namespace: ns, LabelSelector: "watch=yes"}})
+	require.NoError(t, err)
+	meta := metav1.ObjectMeta{Namespace: ns, Name: "api", UID: "u1", Generation: 1, Labels: map[string]string{"watch": "yes"}}
+	deploy := &appsv1.Deployment{ObjectMeta: meta}
+	sts := &appsv1.StatefulSet{ObjectMeta: meta, Spec: appsv1.StatefulSetSpec{Replicas: new(int32(2))}}
+	ds := &appsv1.DaemonSet{ObjectMeta: meta, Status: appsv1.DaemonSetStatus{DesiredNumberScheduled: 1}}
+	client := fake.NewClientset(deploy, sts, ds)
+	w, err := kube.NewWatcher(kube.WatcherOptions{Client: client, Matcher: m, TrackerCfg: config.DefaultConfig().Tracker})
+	require.NoError(t, err)
+	require.NoError(t, w.StartAndSync(ctx))
+	w.EnableLiveUpdates()
+	apps := client.AppsV1()
+	update := func() *model.ScaleToZero {
+		t.Helper()
+		deploy.Generation++
+		_, updateErr := apps.Deployments(ns).Update(ctx, deploy, metav1.UpdateOptions{})
+		require.NoError(t, updateErr)
+		return recvWorkloadUpdate(t, w.Updates()).ScaleToZero
+	}
+	deploy.Spec.Replicas = new(int32)
+	scale := update()
+	require.NotNil(t, scale)
+	assert.Equal(t, int32(1), scale.PreviousReplicas)
+	assert.Nil(t, update())
+	deploy.Spec.Replicas = new(int32(1))
+	assert.Nil(t, update())
+	deploy.UID = "u2"
+	deploy.Spec.Replicas = new(int32)
+	assert.Nil(t, update())
+	deploy.Spec.Replicas = new(int32(1))
+	deploy.Labels = nil
+	assert.Nil(t, update())
+	deploy.Spec.Replicas = new(int32)
+	deploy.Labels = meta.Labels
+	assert.Nil(t, update())
+
+	sts.Spec.Replicas = new(int32)
+	sts.Generation++
+	_, err = apps.StatefulSets(ns).Update(ctx, sts, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	scale = recvWorkloadUpdate(t, w.Updates()).ScaleToZero
+	require.NotNil(t, scale)
+	assert.Equal(t, int32(2), scale.PreviousReplicas)
+	ds.Status.DesiredNumberScheduled = 0
+	_, err = apps.DaemonSets(ns).UpdateStatus(ctx, ds, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	assert.Nil(t, recvWorkloadUpdate(t, w.Updates()).ScaleToZero)
+}
+
 func TestWatcherRSOwnerReverseIndexOutOfOrderAndNonTargetPruning(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

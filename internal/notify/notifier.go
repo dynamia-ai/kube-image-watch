@@ -120,6 +120,7 @@ func BuildCommitPlan(items []model.ChangeItem) model.CommitPlan {
 			Workload:              item.Workload.Key,
 			DisplayName:           item.Workload.DisplayName,
 			WorkloadUID:           item.Workload.UID,
+			WorkloadGeneration:    item.Workload.Generation,
 			Kind:                  item.Kind,
 			SpecImage:             item.NewSpecImage,
 			TargetDigests:         slices.Clone(item.NewDigests),
