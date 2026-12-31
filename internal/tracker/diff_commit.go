@@ -304,6 +304,32 @@ func (c *Coordinator) isHelmLockedInFlight(hk model.HelmReleaseKey) bool {
 	return false
 }
 
+func isScaleToZeroKind(kind model.WorkloadKind) bool {
+	return kind == model.KindDeployment || kind == model.KindStatefulSet
+}
+
+// Pod and ReplicaSet snapshots may see zero before the workload callback.
+// Keep the positive baseline for recovery until the event is saved with it or committed.
+func (c *Coordinator) canUpdateDesiredReplicas(wk model.WorkloadKey, wb *workloadBaselineMem, wObs model.WorkloadSnapshot) bool {
+	if c.notifier == nil || wb.desiredReplicas <= 0 || wObs.DesiredReplicas > 0 || !isScaleToZeroKind(wk.Kind) {
+		return true
+	}
+	return c.hasDurableScaleToZero(wk, wb, wObs)
+}
+
+func (c *Coordinator) hasDurableScaleToZero(wk model.WorkloadKey, wb *workloadBaselineMem, wObs model.WorkloadSnapshot) bool {
+	if wb.lastScaleGeneration > wb.lastPositiveGeneration {
+		return true
+	}
+	for _, pending := range c.pendingScaleDowns {
+		if pending.Key == wk && pending.UID == wObs.UID &&
+			(wb.lastPositiveGeneration == 0 || pending.Generation > wb.lastPositiveGeneration) {
+			return true
+		}
+	}
+	return false
+}
+
 // applySilentTransitions executes silent UID sync, silent first-digest latch, silent subset narrowing,
 // and silent lifecycle updates when notifyWorkloadLifecycle is false.
 func (c *Coordinator) applySilentTransitions() bool {
@@ -339,14 +365,19 @@ func (c *Coordinator) applySilentTransitions() bool {
 			continue
 		}
 
-		if wb.desiredReplicas != wObs.DesiredReplicas {
-			wb.desiredReplicas = wObs.DesiredReplicas
-			changed = true
-		}
 		// Generation numbers are local to a UID. Digest baselines survive recreation.
 		if wb.uid != wObs.UID {
 			wb.lastScaleGeneration = 0
+			wb.lastPositiveGeneration = 0
 			wb.uid = wObs.UID
+			wb.desiredReplicas = wObs.DesiredReplicas
+			changed = true
+		}
+		if wObs.DesiredReplicas > 0 {
+			wb.lastPositiveGeneration = max(wb.lastPositiveGeneration, wObs.Generation)
+		}
+		if wb.desiredReplicas != wObs.DesiredReplicas && c.canUpdateDesiredReplicas(wk, wb, wObs) {
+			wb.desiredReplicas = wObs.DesiredReplicas
 			changed = true
 		}
 		if wb.displayName != wObs.DisplayName {
@@ -956,7 +987,7 @@ func (c *Coordinator) applyCommitPlan(plan model.CommitPlan) {
 	for _, entry := range plan.Entries {
 		switch entry.Kind {
 		case model.ChangeScaledToZero:
-			c.pendingScaleDowns = slices.DeleteFunc(c.pendingScaleDowns, func(scale model.ScaleToZero) bool {
+			c.pendingScaleDowns = slices.DeleteFunc(c.pendingScaleDowns, func(scale pendingScaleDown) bool {
 				return scale.Matches(entry)
 			})
 			if wb := c.notified[entry.Workload]; wb != nil && wb.uid == entry.WorkloadUID {
@@ -1115,13 +1146,18 @@ func (c *Coordinator) ensureWorkloadBaseline(key model.WorkloadKey, displayName,
 			uid:             uid,
 			containers:      make(map[model.ContainerKey]*model.ContainerBaseline),
 		}
+		if obs := c.observed[key]; obs.UID == uid && obs.DesiredReplicas > 0 {
+			wb.lastPositiveGeneration = obs.Generation
+		}
 		c.notified[key] = wb
 		return wb
 	}
 	if displayName != "" {
 		wb.displayName = displayName
 	}
-	if uid != "" {
+	if uid != "" && wb.uid != uid {
+		wb.lastScaleGeneration = 0
+		wb.lastPositiveGeneration = 0
 		wb.uid = uid
 	}
 	return wb
@@ -1143,8 +1179,15 @@ func (c *Coordinator) persistBaseline(ctx context.Context) {
 		model.SortHelmReleaseBaselines(helmReleases)
 	}
 
+	var pending []model.ScaleToZero
+	if len(c.pendingScaleDowns) > 0 {
+		pending = make([]model.ScaleToZero, len(c.pendingScaleDowns))
+		for i, scale := range c.pendingScaleDowns {
+			pending[i] = scale.ScaleToZero
+		}
+	}
 	st := model.PersistedState{
-		PendingScaleDowns:  slices.Clone(c.pendingScaleDowns),
+		PendingScaleDowns:  pending,
 		SchemaVersion:      model.StateSchemaVersion,
 		Cluster:            c.clusterIdentity,
 		TargetsFingerprint: c.targetsFingerprint,
@@ -1196,13 +1239,17 @@ func buildSilentWorkloadBaseline(w model.WorkloadSnapshot) *workloadBaselineMem 
 			AwaitingFirstDigest: len(ctr.TargetDigests) == 0,
 		}
 	}
-	return &workloadBaselineMem{
+	wb := &workloadBaselineMem{
 		desiredReplicas: w.DesiredReplicas,
 		key:             w.Key,
 		displayName:     w.DisplayName,
 		uid:             w.UID,
 		containers:      ctrs,
 	}
+	if w.DesiredReplicas > 0 {
+		wb.lastPositiveGeneration = w.Generation
+	}
+	return wb
 }
 
 func buildSilentHelmBaseline(hr model.HelmReleaseSnapshot) *helmBaselineMem {

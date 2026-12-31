@@ -76,13 +76,19 @@ func (hb *helmBaselineMem) toPersisted() model.HelmReleaseBaseline {
 	}
 }
 
+type pendingScaleDown struct {
+	model.ScaleToZero
+	inferred bool
+}
+
 type workloadBaselineMem struct {
-	lastScaleGeneration int64
-	desiredReplicas     int32
-	key                 model.WorkloadKey
-	displayName         string
-	uid                 string
-	containers          map[model.ContainerKey]*model.ContainerBaseline
+	lastScaleGeneration    int64
+	lastPositiveGeneration int64
+	desiredReplicas        int32
+	key                    model.WorkloadKey
+	displayName            string
+	uid                    string
+	containers             map[model.ContainerKey]*model.ContainerBaseline
 }
 
 func (wb *workloadBaselineMem) toPersisted() model.WorkloadBaseline {
@@ -152,7 +158,7 @@ type Coordinator struct {
 	logger             *slog.Logger
 
 	observed             map[model.WorkloadKey]model.WorkloadSnapshot
-	pendingScaleDowns    []model.ScaleToZero
+	pendingScaleDowns    []pendingScaleDown
 	scaleDirty           bool
 	notified             map[model.WorkloadKey]*workloadBaselineMem
 	absentSince          map[model.WorkloadKey]time.Time
@@ -358,7 +364,7 @@ func (c *Coordinator) restoreFromPersisted(ctx context.Context, persisted model.
 				continue
 			}
 		}
-		c.pendingScaleDowns = append(c.pendingScaleDowns, scale)
+		c.pendingScaleDowns = append(c.pendingScaleDowns, pendingScaleDown{ScaleToZero: scale})
 	}
 
 	for _, wb := range persisted.Workloads {
@@ -371,6 +377,9 @@ func (c *Coordinator) restoreFromPersisted(ctx context.Context, persisted model.
 				displayName:     wObs.DisplayName,
 				uid:             wb.UID,
 				containers:      make(map[model.ContainerKey]*model.ContainerBaseline, len(wb.Containers)),
+			}
+			if wb.UID == wObs.UID && wObs.DesiredReplicas > 0 {
+				mem.lastPositiveGeneration = wObs.Generation
 			}
 			// Evaluate the live workload's actual rule (including labelSelector) rather than ignoring labels.
 			matchedRule, hasRule := c.source.MatchWorkloadRule(wb.Key)
@@ -494,6 +503,11 @@ func (c *Coordinator) restoreFromPersisted(ctx context.Context, persisted model.
 func (c *Coordinator) Run(ctx context.Context) error {
 	defer c.stopAllTimers()
 
+	// Reconcile buffered callbacks before a ready debounce timer can page inferred events.
+	if !c.drainInitialUpdates(ctx) {
+		return nil
+	}
+
 	for {
 		var debounceCh <-chan time.Time
 		if c.debounceTimer != nil {
@@ -565,6 +579,33 @@ func (c *Coordinator) Run(ctx context.Context) error {
 			}
 			close(ack)
 		}
+	}
+}
+
+func (c *Coordinator) drainInitialUpdates(ctx context.Context) bool {
+	updated := false
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case ev, ok := <-c.source.Updates():
+			if !ok {
+				return false
+			}
+			c.applyObservedEvent(ev)
+		case hev, ok := <-c.source.HelmUpdates():
+			if !ok {
+				return false
+			}
+			c.applyHelmObservedEvent(hev)
+		default:
+			if updated {
+				c.reconcile(ctx)
+				c.publishSnapshotLocked()
+			}
+			return true
+		}
+		updated = true
 	}
 }
 
@@ -711,7 +752,7 @@ func (c *Coordinator) broadcastIdleChange() {
 
 func (c *Coordinator) applyObservedEvent(ev kube.WorkloadUpdateEvent) {
 	if ev.ScaleToZero != nil {
-		c.recordScaleToZero(*ev.ScaleToZero)
+		c.recordScaleToZero(*ev.ScaleToZero, false)
 	}
 	if ev.Exists && ev.Snapshot != nil {
 		c.observed[ev.Key] = *ev.Snapshot
@@ -728,16 +769,23 @@ func (c *Coordinator) applyObservedEvent(ev kube.WorkloadUpdateEvent) {
 
 func (c *Coordinator) restoreReplicaTransition(wb model.WorkloadBaseline, next model.WorkloadSnapshot) {
 	if wb.DesiredReplicas <= 0 || next.DesiredReplicas != 0 || wb.UID != next.UID ||
-		(next.Key.Kind != model.KindDeployment && next.Key.Kind != model.KindStatefulSet) {
+		!isScaleToZeroKind(next.Key.Kind) {
 		return
 	}
 	c.recordScaleToZero(model.ScaleToZero{
 		Key: next.Key, UID: next.UID, Generation: next.Generation,
 		DisplayName: next.DisplayName, PreviousReplicas: wb.DesiredReplicas,
-	})
+	}, true)
 }
 
-func (c *Coordinator) recordScaleToZero(scale model.ScaleToZero) {
+func scaleGenerationCoveredByInferred(callbackGen, inferredGen int64) bool {
+	if callbackGen > 0 && inferredGen > 0 {
+		return callbackGen <= inferredGen
+	}
+	return callbackGen == 0 && inferredGen == 0
+}
+
+func (c *Coordinator) recordScaleToZero(scale model.ScaleToZero, inferred bool) {
 	if c.notifier == nil {
 		return
 	}
@@ -745,25 +793,44 @@ func (c *Coordinator) recordScaleToZero(scale model.ScaleToZero) {
 	if wb := c.notified[scale.Key]; wb != nil && wb.uid == scale.UID && scale.Generation > 0 && scale.Generation <= wb.lastScaleGeneration {
 		return
 	}
-	latest := -1
+	latest, inferredIdx := -1, -1
 	for i, pending := range c.pendingScaleDowns {
 		if pending.Key != scale.Key {
 			continue
 		}
 		if pending.UID == scale.UID && pending.Generation == scale.Generation {
+			if pending.inferred && !inferred && !c.isScaleDownLocked(pending.ScaleToZero) {
+				scale.EarlierCount = pending.EarlierCount
+				c.pendingScaleDowns[i] = pendingScaleDown{ScaleToZero: scale}
+				c.scaleDirty = true
+			}
 			return
+		}
+		// An exact duplicate later in the queue takes priority over this candidate.
+		if !inferred && inferredIdx < 0 && pending.inferred && pending.UID == scale.UID &&
+			scaleGenerationCoveredByInferred(scale.Generation, pending.Generation) {
+			inferredIdx = i
 		}
 		latest = i
 	}
+	if inferredIdx >= 0 {
+		pending := c.pendingScaleDowns[inferredIdx]
+		if !c.isScaleDownLocked(pending.ScaleToZero) {
+			scale.EarlierCount = pending.EarlierCount
+			c.pendingScaleDowns[inferredIdx] = pendingScaleDown{ScaleToZero: scale}
+			c.scaleDirty = true
+		}
+		return
+	}
 	// During an outage retain the latest transition and count earlier ones.
 	// A page already handed to the notifier must remain independently committable.
-	if latest >= 0 && c.canCombineScaleDown(c.pendingScaleDowns[latest]) {
+	if latest >= 0 && c.canCombineScaleDown(c.pendingScaleDowns[latest].ScaleToZero) {
 		scale.EarlierCount = c.pendingScaleDowns[latest].EarlierCount + 1
-		c.pendingScaleDowns[latest] = scale
+		c.pendingScaleDowns[latest] = pendingScaleDown{ScaleToZero: scale, inferred: inferred}
 		c.scaleDirty = true
 		return
 	}
-	c.pendingScaleDowns = append(c.pendingScaleDowns, scale)
+	c.pendingScaleDowns = append(c.pendingScaleDowns, pendingScaleDown{ScaleToZero: scale, inferred: inferred})
 	c.scaleDirty = true
 }
 
@@ -771,15 +838,19 @@ func (c *Coordinator) canCombineScaleDown(pending model.ScaleToZero) bool {
 	if c.retryAttempt == 0 && !c.permanentConfigErr {
 		return false
 	}
+	return !c.isScaleDownLocked(pending)
+}
+
+func (c *Coordinator) isScaleDownLocked(pending model.ScaleToZero) bool {
 	if slices.ContainsFunc(c.inFlightPlan.Entries, pending.Matches) {
-		return false
+		return true
 	}
 	for _, page := range c.flushQueue {
 		if slices.ContainsFunc(page.CommitPlan.Entries, pending.Matches) {
-			return false
+			return true
 		}
 	}
-	return c.pendingUncertainPage == nil || !slices.ContainsFunc(c.pendingUncertainPage.CommitPlan.Entries, pending.Matches)
+	return c.pendingUncertainPage != nil && slices.ContainsFunc(c.pendingUncertainPage.CommitPlan.Entries, pending.Matches)
 }
 
 func (c *Coordinator) applyHelmObservedEvent(ev kube.HelmReleaseUpdateEvent) {
